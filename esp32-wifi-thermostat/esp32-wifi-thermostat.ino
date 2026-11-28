@@ -548,6 +548,11 @@ void handleMetrics() {
     response += "pid_i " + String(I) + "\n";
     response += "pid_d " + String(D) + "\n";
     response += "pid_output " + String(output) + "\n";
+    // Board health (the board lives in a closed wall box). The ESP32's internal sensor is
+    // uncalibrated (offset of several degrees between chips): use it for trends, not absolutes.
+    response += "board_chip_temperature_celsius " + String(temperatureRead()) + "\n";
+    response += "wifi_rssi_dbm " + String(WiFi.RSSI()) + "\n";
+    response += "uptime_seconds " + String(millis() / 1000) + "\n";
 
     server.send(200, "text/plain", response);
 }
