@@ -23,7 +23,7 @@ MIN_WATER = 25.0  # overall clamp of the water setpoint
 MAX_WATER = 55.0
 
 # Floor (ground floor): FLOOR_BASE + FLOOR_SLOPE * (20 - outdoor), clamped
-FLOOR_BASE = 22.0
+FLOOR_BASE = 25.0
 FLOOR_SLOPE = 0.3
 FLOOR_MIN = 25.0
 FLOOR_MAX = 35.0

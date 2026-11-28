@@ -111,9 +111,9 @@ const float curveSlope = 1.3;
 const float curveOffset = 0.0;
 
 // Floor heating curve (ground floor, gentler): floorCurveBase + floorCurveSlope * (20 - outdoor),
-// clamped to floorMinWater..floorMaxWater. e.g. outdoor 10 -> 25 C, 2 -> 27.4 C, -5 -> 29.5 C.
+// clamped to floorMinWater..floorMaxWater. e.g. outdoor 10 -> 28 C, 2 -> 30.4 C, -5 -> 32.5 C.
 // The floor unit's thermostatic mixing head (~40 C) caps the floor side when radiators need more.
-const float floorCurveBase = 22.0;
+const float floorCurveBase = 25.0;
 const float floorCurveSlope = 0.3;
 const float floorMinWater = 25.0;
 const float floorMaxWater = 35.0;

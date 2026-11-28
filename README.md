@@ -41,7 +41,7 @@ Two heat demands share one boiler:
 
 ```
 radiator curve = room setpoint + 1.3 × (room setpoint − outdoor)    (+ PI trim on the room error)
-floor curve    = clamp(22 + 0.3 × (20 − outdoor), 25 °C, 35 °C)
+floor curve    = clamp(25 + 0.3 × (20 − outdoor), 25 °C, 35 °C)
 
 radiators only → water = radiator curve + PI
 floor only     → water = floor curve
