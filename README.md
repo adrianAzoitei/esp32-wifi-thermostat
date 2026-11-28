@@ -28,19 +28,31 @@ Values must be numeric and within -10 to 40 °C; anything else is rejected with 
 
 **Failsafe:** if no room temperature arrives for 30 minutes (and after every boot, until the first one arrives), the thermostat stops requesting central heating and holds the PID in reset. `/metrics` exposes `failsafe`, `ch_active` and `room_temperature_age_seconds`. The sender therefore needs to push at least every 30 minutes, even when the value hasn't changed.
 
-## Water temperature control (weather compensation)
+## Water temperature control (radiators + floor heating)
 
-While heating, the boiler water setpoint is:
+Two heat demands share one boiler:
+
+- **Radiators** (first floor): the leader room from Home Assistant. CH switches on at setpoint − 0.3 °C and off at setpoint + 0.3 °C.
+- **Floor heating** (ground floor, base load): on while `/floor` is 1 (HA mirrors the floor pump switch) and outdoor is below 16 °C. It's off at boot until HA has sent it.
+
+**Neither heats while the failsafe is active**, so if HA stops sending data, nothing heats, floor included.
 
 ```
-heating curve = room setpoint + 1.0 × (room setpoint − outdoor temperature)
-water setpoint = clamp(heating curve + PI trim on the room error, 25 °C, 55 °C)
+radiator curve = room setpoint + 1.3 × (room setpoint − outdoor)    (+ PI trim on the room error)
+floor curve    = clamp(22 + 0.3 × (20 − outdoor), 25 °C, 35 °C)
+
+radiators only → water = radiator curve + PI
+floor only     → water = floor curve
+both           → water = max(radiator curve + PI, floor curve)
+water setpoint clamped to 25–55 °C
 ```
 
-- The outdoor temperature is pushed to `/outdoor_temperature` (Home Assistant sends the Met.no forecast temperature every 5 minutes). If none has arrived for 2 hours, 0 °C is assumed.
-- The PI trim (Kp 5, Ki 0.002, integral limited to ±10 °C) only runs while heating; its learned value is kept while CH is off.
+- The floor unit's thermostatic mixing head (~40 °C) caps the floor side whenever the radiators need hotter water.
+- The outdoor temperature is pushed to `/outdoor_temperature` (HA sends the Met.no forecast temperature every 5 minutes). If none has arrived for 2 hours, 0 °C is assumed.
+- The PI trim (Kp 5, Ki 0.002, integral limited to ±10 °C) only runs for radiator demand, and keeps its learned value in between.
 - The 55 °C maximum keeps the return water cool enough for a condensing boiler to condense.
-- CH switches off at setpoint + 0.3 °C and back on at setpoint − 0.3 °C, so the boiler can keep running at a low temperature rather than cycling.
+- The water setpoint is sent to the boiler with fractional degrees (OpenTherm f8.8).
+- `tools/plot_curves.py` plots both curves (plotly). Its constants mirror the firmware.
 
 ## CH water pressure
 
@@ -59,6 +71,7 @@ Everything printed to serial is also sent as RFC 5424 syslog over UDP to `syslog
 | `/room_temperature` | Set current room temperature (`value=<°C>`) |
 | `/room_setpoint` | Set target room temperature (`value=<°C>`, clamped to 0–30) |
 | `/outdoor_temperature` | Set outdoor temperature for the heating curve (`value=<°C>`, -40 to 50) |
+| `/floor` | Enable/disable the floor heating base load (`value=0\|1`) |
 | `/status` | Set mode bitmask (`value=<0-255>`; bit 0 = CH enabled, bit 2 = cooling) |
 | `/hysteresis` | Toggle hysteresis on/off |
 | `/reset` | Reset PID state |

@@ -103,10 +103,20 @@ const float maxOutdoorTemp = 50.0;
 const unsigned long outdoorTempStaleMs = 2UL * 60UL * 60UL * 1000UL;  // older than 2 h -> use fallback
 const float fallbackOutdoorTemp = 0.0;  // assumed outdoor temp when none is fresh (conservative winter value)
 
-// Heating curve: base water temp = room setpoint + curveSlope * (room setpoint - outdoor) + curveOffset
-// e.g. setpoint 20, slope 1.0: outdoor 10 -> 30 C, outdoor 0 -> 40 C, outdoor -10 -> 50 C
-const float curveSlope = 1.0;
+// Radiator heating curve (first floor, poorly insulated -> steeper):
+// base water temp = room setpoint + curveSlope * (room setpoint - outdoor) + curveOffset
+// e.g. setpoint 20, slope 1.3: outdoor 10 -> 33 C, outdoor 2 -> 43 C, outdoor -5 -> 52.5 C
+const float curveSlope = 1.3;
 const float curveOffset = 0.0;
+
+// Floor heating curve (ground floor, gentler): floorCurveBase + floorCurveSlope * (20 - outdoor),
+// clamped to floorMinWater..floorMaxWater. e.g. outdoor 10 -> 25 C, 2 -> 27.4 C, -5 -> 29.5 C.
+// The floor unit's thermostatic mixing head (~40 C) caps the floor side when radiators need more.
+const float floorCurveBase = 22.0;
+const float floorCurveSlope = 0.3;
+const float floorMinWater = 25.0;
+const float floorMaxWater = 35.0;
+const float floorOutdoorCutoff = 16.0;  // no floor demand at or above this outdoor temperature
 
 // Controller runs every 30 s: curve + PI trim on the room temperature error
 const unsigned long pidIntervalMs = 30UL * 1000UL;
@@ -146,6 +156,7 @@ const char HTTP_INFO[] PROGMEM = "<table width=\"100%\">\
 <tr><th>Central Heating</th><td><label class=\"s\"><input type=\"checkbox\" id=\"0\" {s} /><div class=\"sl\"></div></label></td></tr>\
 <tr><th>Cooling</th><td><label class=\"s\"><input type=\"checkbox\" id=\"2\" {c} /><div class=\"sl\"></div></label></td></tr>\
 <tr><th>Failsafe (stale room temp)</th><td><label class=\"s\"><input class=\"e\" type=\"checkbox\" disabled {f} /><div class=\"sl\"></div></label></td></tr>\
+<tr><th>Floor heating</th><td><label class=\"s\"><input type=\"checkbox\" disabled {fl} /><div class=\"sl\"></div></label></td></tr>\
 <tr><th>Fault</th><td><label class=\"s\"><input class=\"e\" type=\"checkbox\" disabled {0} /><div class=\"sl\"></div></label></td></tr>\
 <tr><th>Diagnostic</th><td><label class=\"s\"><input class=\"e\" type=\"checkbox\" disabled {6} /><div class=\"sl\"></div></label></td></tr>\
 <tr><th>CH temperature</th><td><div class=\"p\"><div style=\"width:{t}%\">&nbsp;</div><span>{t} &#8451;</span></div></td></tr>\
@@ -196,6 +207,9 @@ unsigned long marked_min = 0;
 float outdoor_temperature = fallbackOutdoorTemp;
 unsigned long outdoor_temperature_ms = 0;
 bool outdoor_temperature_received = false;
+
+// Floor heating enabled (POST /floor, mirrors HA's floor pump switch). Off until HA pushes it.
+bool floor_enabled = false;
 
 // On/off band around the room setpoint. CH stays on slightly past the setpoint so the boiler
 // can keep running at a low water temperature instead of cycling; the PI trim then sees
@@ -249,10 +263,6 @@ unsigned long roomTemperatureAgeMs() {
     return room_temperature_received ? millis() - room_temperature_ms : ULONG_MAX;
 }
 
-bool chActive() {
-    return CHEnabled && !failsafe;
-}
-
 bool isValidOutdoorTemperature(float t) {
     return !isnan(t) && t >= minOutdoorTemp && t <= maxOutdoorTemp;
 }
@@ -272,9 +282,32 @@ bool outdoorTemperatureFresh() {
     return outdoorTemperatureAgeMs() <= outdoorTempStaleMs;
 }
 
+// Outdoor temperature used by the curves: the latest pushed value, or the fallback when stale
+float effectiveOutdoorTemperature() {
+    return outdoorTemperatureFresh() ? outdoor_temperature : fallbackOutdoorTemp;
+}
+
 float heatingCurve(float setpoint) {
-    float outdoor = outdoorTemperatureFresh() ? outdoor_temperature : fallbackOutdoorTemp;
-    return setpoint + curveSlope * (setpoint - outdoor) + curveOffset;
+    return setpoint + curveSlope * (setpoint - effectiveOutdoorTemperature()) + curveOffset;
+}
+
+float floorCurve() {
+    float t = floorCurveBase + floorCurveSlope * (20.0f - effectiveOutdoorTemperature());
+    return constrain(t, floorMinWater, floorMaxWater);
+}
+
+// Heat demands. Both are blocked by the failsafe: if HA stops sending room data, nothing heats.
+bool radiatorDemand() {
+    return CHEnabled && !failsafe;  // leader-room hysteresis
+}
+
+bool floorDemand() {
+    // floor_enabled mirrors HA's floor pump switch; it defaults to off until HA has pushed it
+    return floor_enabled && !failsafe && effectiveOutdoorTemperature() < floorOutdoorCutoff;
+}
+
+bool chActive() {
+    return radiatorDemand() || floorDemand();
 }
 
 void resetPid() {
@@ -396,6 +429,7 @@ String getInfo() {
     page.replace("{0}", bitRead(boiler_status, 0) ? "checked=\"checked\"" : "");
     page.replace("{s}", CHEnabled ? "checked=\"checked\"" : "");
     page.replace("{c}", CoolingEnabled ? "checked=\"checked\"" : "");
+    page.replace("{fl}", floorDemand() ? "checked=\"checked\"" : "");
     page.replace("{f}", failsafe ? "checked=\"checked\"" : "");
     page.replace("{6}", bitRead(boiler_status, 6) ? "checked=\"checked\"" : "");
 
@@ -501,6 +535,10 @@ void handleMetrics() {
     response += "boiler_status " + String(boiler_status) + "\n";
     response += "ch_enabled " + String(CHEnabled) + "\n";
     response += "ch_active " + String(chActive() ? 1 : 0) + "\n";
+    response += "radiator_demand " + String(radiatorDemand() ? 1 : 0) + "\n";
+    response += "floor_enabled " + String(floor_enabled ? 1 : 0) + "\n";
+    response += "floor_demand " + String(floorDemand() ? 1 : 0) + "\n";
+    response += "floor_curve_setpoint " + String(floorCurve()) + "\n";
     response += "failsafe " + String(failsafe ? 1 : 0) + "\n";
     response += "pid_p " + String(P) + "\n";
     response += "pid_i " + String(I) + "\n";
@@ -599,6 +637,19 @@ void handleRoomTemperature() {
     }
     Log.println(">>> Room temperature updated: " + String(t));
     setRoomTemperature(t);
+    server.send(200, "text/html", String("ok"));
+}
+
+void handleFloor() {
+    long value;
+    if (!parseIntArg("value", value) || (value != 0 && value != 1)) {
+        sendBadRequest("value must be 0 or 1");
+        return;
+    }
+    if ((value == 1) != floor_enabled) {
+        Log.println(String(">>> Floor heating ") + (value == 1 ? "enabled" : "disabled"));
+    }
+    floor_enabled = value == 1;
     server.send(200, "text/html", String("ok"));
 }
 
@@ -781,6 +832,7 @@ void setup(void) {
     server.on("/room_setpoint", handleRoomSetpoint);
     server.on("/room_temperature", handleRoomTemperature);
     server.on("/outdoor_temperature", handleOutdoorTemperature);
+    server.on("/floor", handleFloor);
     server.on("/test", []() {
         server.send(200, "text/plain", "this works as well");
         });
@@ -874,7 +926,8 @@ unsigned int buildRequest(byte req_idx)
         status <<= 8;
         return ot.buildRequest(OpenThermMessageType::READ, OpenThermMessageID::Status, status);
     case OpenThermMessageID::TSet:
-        return ot.buildRequest(OpenThermMessageType::WRITE, OpenThermMessageID::TSet, ((uint16_t)ch_setpoint) << 8);
+        // f8.8 fixed point: send fractional degrees too, not just whole ones
+        return ot.buildRequest(OpenThermMessageType::WRITE, OpenThermMessageID::TSet, (uint16_t)(ch_setpoint * 256.0f));
     case OpenThermMessageID::Tboiler:
         return ot.buildRequest(OpenThermMessageType::READ, OpenThermMessageID::Tboiler, 0);
     case OpenThermMessageID::RelModLevel:
@@ -948,24 +1001,35 @@ void loop(void) {
     handleOpenTherm();
     server.handleClient();
 
-    static bool wasActive = false;
+    static int lastDemand = -1;
     unsigned long now = millis();
     if (now - ts >= 1000) {
         ts = now;
         updateFailsafe();
         if (!failsafe && hysteresis) updateBoilerState(room_setpoint, room_temperature);
     }
-    bool active = chActive();
-    if (active && !wasActive) {
-        pid_ts = now - pidIntervalMs;  // CH just switched on: compute a fresh water setpoint right away
+    bool rad = radiatorDemand();
+    bool floorOn = floorDemand();
+    int demand = (rad ? 2 : 0) | (floorOn ? 1 : 0);
+    if (demand != lastDemand) {
+        // Demand changed (e.g. CH just switched on, or radiators joined the floor):
+        // compute a fresh water setpoint right away
+        if (demand != 0) pid_ts = now - pidIntervalMs;
+        Log.println(String("Heat demand: radiators=") + (rad ? "on" : "off") + " floor=" + (floorOn ? "on" : "off"));
+        lastDemand = demand;
     }
-    wasActive = active;
-    // Only run the controller while heating, so the integral learns from real heating periods
-    // and keeps that learned trim (frozen) while CH is off
-    if (active && now - pid_ts >= pidIntervalMs) {
+    if (demand != 0 && now - pid_ts >= pidIntervalMs) {
         // Cap dt so a long gap (e.g. leaving failsafe) can't dump a huge step into the integral
         float dt = min(now - pid_ts, pidIntervalMs) / 1000.0;
         pid_ts = now;
-        ch_setpoint = computeBoilerWaterSetpoint(room_setpoint, room_temperature, dt);
+        if (rad) {
+            // The PI only runs for radiator demand, so its integral learns only from radiator periods
+            float radSetpoint = computeBoilerWaterSetpoint(room_setpoint, room_temperature, dt);
+            ch_setpoint = floorOn ? max(radSetpoint, floorCurve()) : radSetpoint;
+        } else {
+            ch_setpoint = floorCurve();
+            Log.println("floor only: outdoor=" + String(effectiveOutdoorTemperature())
+                + " floor curve=" + String(ch_setpoint) + " boiler setpoint=" + String(ch_setpoint));
+        }
     }
 }
