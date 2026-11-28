@@ -26,13 +26,15 @@ curl -X POST -d "value=20.5" http://thermostat.home/room_temperature
 
 Values must be numeric and within -10 to 40 °C; anything else is rejected with `400`.
 
-**Failsafe:** if no room temperature arrives for 30 minutes (and after every boot, until the first one arrives), the thermostat stops requesting central heating and holds the PID in reset. `/metrics` exposes `failsafe`, `ch_active` and `room_temperature_age_seconds`. The sender therefore needs to push at least every 30 minutes, even when the value hasn't changed.
+**Failsafe:** if Home Assistant sends nothing (`/radiators`, `/floor`, `/room_temperature` or `/outdoor_temperature`) for 30 minutes, and after every boot until its first push, nothing heats, floor included. The PID is held in reset. `/metrics` exposes `failsafe`, `ha_contact_age_seconds` and `ch_active`. HA therefore pushes every 5 minutes, even when nothing has changed.
+
+Room temperature and setpoint are only meaningful while a radiator is calling. With `/radiators` at 0, they're omitted from `/metrics` (Grafana shows a gap; HA's REST sensors read `unknown`), and the web UI shows `n/a`.
 
 ## Water temperature control (radiators + floor heating)
 
 Two heat demands share one boiler:
 
-- **Radiators** (first floor): the leader room from Home Assistant. CH switches on at setpoint − 0.3 °C and off at setpoint + 0.3 °C.
+- **Radiators** (first floor): on while `/radiators` is 1. HA sends 1 when any radiator valve is calling for heat; the valves do their own on/off. The leader room's temperature and setpoint (`/room_temperature`, `/room_setpoint`) only set the water temperature.
 - **Floor heating** (ground floor, base load): on while `/floor` is 1 (HA mirrors the floor pump switch) and outdoor is below 16 °C. It's off at boot until HA has sent it.
 
 **Neither heats while the failsafe is active**, so if HA stops sending data, nothing heats, floor included.
@@ -72,8 +74,8 @@ Everything printed to serial is also sent as RFC 5424 syslog over UDP to `syslog
 | `/room_setpoint` | Set target room temperature (`value=<°C>`, clamped to 0–30) |
 | `/outdoor_temperature` | Set outdoor temperature for the heating curve (`value=<°C>`, -40 to 50) |
 | `/floor` | Enable/disable the floor heating base load (`value=0\|1`) |
-| `/status` | Set mode bitmask (`value=<0-255>`; bit 0 = CH enabled, bit 2 = cooling) |
-| `/hysteresis` | Toggle hysteresis on/off |
+| `/radiators` | Radiator demand from HA (`value=0\|1`: any valve calling for heat) |
+| `/status` | Set mode bitmask (`value=<0-255>`; bit 2 = cooling; bit 0 is ignored, radiator demand comes from `/radiators`) |
 | `/reset` | Reset PID state |
 | `/ch_temp` | Set boiler water setpoint manually (overwritten by the PID on its next step) |
 | `/msg` | Send a raw OpenTherm message (debug) |

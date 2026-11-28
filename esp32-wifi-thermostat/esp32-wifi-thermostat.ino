@@ -92,10 +92,11 @@ SyslogTee Log;
 const int OT_IN_PIN = 21;  //4 for ESP8266 (D2), 21 for ESP32
 const int OT_OUT_PIN = 22; //5 for ESP8266 (D1), 22 for ESP32
 
-// Room temperature input validation and staleness failsafe
+// Room temperature input validation, and the failsafe: if Home Assistant hasn't sent anything
+// (radiators, floor, room or outdoor temperature) for 30 min, nothing heats.
 const float minRoomTemp = -10.0;  // reject room temperature readings outside this range
 const float maxRoomTemp = 40.0;
-const unsigned long roomTempStaleMs = 30UL * 60UL * 1000UL;  // no fresh reading for 30 min -> failsafe (CH off)
+const unsigned long haStaleMs = 30UL * 60UL * 1000UL;
 
 // Outdoor temperature (POST /outdoor_temperature) drives the heating curve (weather compensation)
 const float minOutdoorTemp = -40.0;  // reject outdoor readings outside this range
@@ -153,7 +154,7 @@ const char HTTP_SCRIPT_UPDATE[] PROGMEM = "window.setInterval(\"update()\", 3000
 const char HTTP_HEAD_END[] PROGMEM = "</head><body onload=\"attachEvents(1)\"><div style=\"text-align:left;display:inline-block;\">";
 const char HTTP_END[] PROGMEM = "</div></body></html>";
 const char HTTP_INFO[] PROGMEM = "<table width=\"100%\">\
-<tr><th>Central Heating</th><td><label class=\"s\"><input type=\"checkbox\" id=\"0\" {s} /><div class=\"sl\"></div></label></td></tr>\
+<tr><th>Radiators calling</th><td><label class=\"s\"><input type=\"checkbox\" disabled {s} /><div class=\"sl\"></div></label></td></tr>\
 <tr><th>Cooling</th><td><label class=\"s\"><input type=\"checkbox\" id=\"2\" {c} /><div class=\"sl\"></div></label></td></tr>\
 <tr><th>Failsafe (stale room temp)</th><td><label class=\"s\"><input class=\"e\" type=\"checkbox\" disabled {f} /><div class=\"sl\"></div></label></td></tr>\
 <tr><th>Floor heating</th><td><label class=\"s\"><input type=\"checkbox\" disabled {fl} /><div class=\"sl\"></div></label></td></tr>\
@@ -179,7 +180,7 @@ const byte requests_count = sizeof(requests) / sizeof(requests[0]);
 // 0x2 was "direct bluetooth sensor"; BLE support was removed and the bit is now ignored
 #define MASTER_STATUS_COOLING_ENABLED 0x4
 
-uint8_t CHEnabled = 0, CoolingEnabled = 0;
+uint8_t CoolingEnabled = 0;
 
 uint8_t boiler_status = 0;
 float ch_temperature = 0;
@@ -190,7 +191,15 @@ float room_setpoint = 18;
 float room_temperature = 18;
 unsigned long room_temperature_ms = 0;     // millis() of last accepted reading
 bool room_temperature_received = false;    // false until the first reading after boot
-bool failsafe = false;                     // true while room temperature is stale; forces CH off
+bool failsafe = false;                     // true while HA has been silent for haStaleMs; nothing heats
+
+// Last contact from Home Assistant (any of /radiators, /floor, /room_temperature, /outdoor_temperature)
+unsigned long ha_contact_ms = 0;
+bool ha_contact_received = false;          // false until HA's first push after boot
+
+// Radiator demand (POST /radiators): set by HA when any radiator valve is calling for heat.
+// While false, the room temperature/setpoint are "not applicable" (omitted from /metrics).
+bool radiators_requested = false;
 float modulation_level = 0;
 
 // CH water pressure (OpenTherm ID 18). Not every boiler implements it.
@@ -210,13 +219,6 @@ bool outdoor_temperature_received = false;
 
 // Floor heating enabled (POST /floor, mirrors HA's floor pump switch). Off until HA pushes it.
 bool floor_enabled = false;
-
-// On/off band around the room setpoint. CH stays on slightly past the setpoint so the boiler
-// can keep running at a low water temperature instead of cycling; the PI trim then sees
-// negative errors too and can wind back down.
-bool hysteresis = true;
-float chOffAbove = 0.3;  // CH off when room >= setpoint + chOffAbove
-float chOnBelow = 0.3;   // CH on when room <= setpoint - chOnBelow
 
 // PI trim on top of the heating curve (units: water C per room C, per room C*s)
 float Kp = 5.0;          // 1 C below setpoint -> +5 C water
@@ -263,6 +265,16 @@ unsigned long roomTemperatureAgeMs() {
     return room_temperature_received ? millis() - room_temperature_ms : ULONG_MAX;
 }
 
+void markHaContact() {
+    ha_contact_ms = millis();
+    ha_contact_received = true;
+}
+
+// Milliseconds since Home Assistant last pushed anything, or ULONG_MAX if nothing since boot.
+unsigned long haContactAgeMs() {
+    return ha_contact_received ? millis() - ha_contact_ms : ULONG_MAX;
+}
+
 bool isValidOutdoorTemperature(float t) {
     return !isnan(t) && t >= minOutdoorTemp && t <= maxOutdoorTemp;
 }
@@ -296,9 +308,9 @@ float floorCurve() {
     return constrain(t, floorMinWater, floorMaxWater);
 }
 
-// Heat demands. Both are blocked by the failsafe: if HA stops sending room data, nothing heats.
+// Heat demands. Both are blocked by the failsafe: if HA goes silent, nothing heats.
 bool radiatorDemand() {
-    return CHEnabled && !failsafe;  // leader-room hysteresis
+    return radiators_requested && !failsafe;  // HA: any radiator valve calling for heat
 }
 
 bool floorDemand() {
@@ -355,16 +367,6 @@ float computeBoilerWaterSetpoint(float setpoint, float roomTemp, float dt) {
     return output;
 }
 
-
-void updateBoilerState(float setpoint, float roomTemp) {
-    if (CHEnabled == 1 && roomTemp >= setpoint + chOffAbove) {
-        // Room has reached (slightly past) the setpoint: stop heating
-        CHEnabled = 0;
-    } else if (CHEnabled == 0 && roomTemp <= setpoint - chOnBelow) {
-        // Room has dropped below the band: start heating again
-        CHEnabled = 1;
-    }
-}
 
 // Parses request arg `name` as a float. Returns false if missing, empty, or not entirely numeric
 // (String::toFloat() silently returns 0 for garbage, which would e.g. set the room temp to 0 °C).
@@ -427,7 +429,7 @@ String getInfo() {
 
     String page = FPSTR(HTTP_INFO);
     page.replace("{0}", bitRead(boiler_status, 0) ? "checked=\"checked\"" : "");
-    page.replace("{s}", CHEnabled ? "checked=\"checked\"" : "");
+    page.replace("{s}", radiators_requested ? "checked=\"checked\"" : "");
     page.replace("{c}", CoolingEnabled ? "checked=\"checked\"" : "");
     page.replace("{fl}", floorDemand() ? "checked=\"checked\"" : "");
     page.replace("{f}", failsafe ? "checked=\"checked\"" : "");
@@ -439,8 +441,9 @@ String getInfo() {
     page.replace("{pw}", String(ch_pressure_valid ? constrain(ch_pressure / 3.0f * 100.0f, 0.0f, 100.0f) : 0.0f));
     page.replace("{pv}", ch_pressure_valid ? String(ch_pressure) + " bar"
                                           : String(pressure_supported ? "waiting..." : "not supported"));
-    page.replace("{r}", String(room_temperature));
-    page.replace("{rp}", String(constrain(room_temperature * 4, 0.0f, 100.0f)));  // bar width %, 25 °C = full
+    // Room temperature only means something while a radiator is calling (it's the leader room)
+    page.replace("{r}", radiators_requested ? String(room_temperature) : String("n/a"));
+    page.replace("{rp}", String(radiators_requested ? constrain(room_temperature * 4, 0.0f, 100.0f) : 0.0f));  // bar width %, 25 °C = full
     page.replace("{rsp}", String(room_setpoint));
     page.replace("{u}", uptime);
     return page;
@@ -493,7 +496,7 @@ void handleMessage() {
 }
 
 void updateStatus(byte status) {
-    CHEnabled = (status & MASTER_STATUS_CH_ENABLED) ? 1 : 0;
+    // Bit 0 (CH) is ignored: radiator demand comes only from Home Assistant (POST /radiators)
     CoolingEnabled = (status & MASTER_STATUS_COOLING_ENABLED) ? 1 : 0;
 }
 
@@ -509,13 +512,9 @@ void handleStatus() {
     server.send(200, "text/html", String("ok"));
 }
 
-void handleHysteresis() {
-    hysteresis = !hysteresis;
-    server.send(200, "text/html", String("ok"));
-}
-
 void handleMetrics() {
     unsigned long age = roomTemperatureAgeMs();
+    unsigned long haAge = haContactAgeMs();
     String response = "";
     // Report 0 while CH is inactive: the TSet still sent to the boiler is irrelevant then
     response += "boiler_setpoint " + String(chActive() ? ch_setpoint : 0.0f) + "\n";
@@ -524,16 +523,21 @@ void handleMetrics() {
     // Only reported once the boiler has answered, so graphs don't dip to 0 bar
     if (ch_pressure_valid) response += "ch_pressure_bar " + String(ch_pressure) + "\n";
     response += "ch_pressure_supported " + String(pressure_supported ? 1 : 0) + "\n";
-    response += "room_setpoint " + String(room_setpoint) + "\n";
-    response += "room_temperature " + String(room_temperature) + "\n";
+    // Room values (leader room) only exist while a radiator is calling; omitted otherwise, so
+    // Grafana shows a gap and HA's REST sensors read "unknown"
+    if (radiators_requested) {
+        response += "room_setpoint " + String(room_setpoint) + "\n";
+        response += "room_temperature " + String(room_temperature) + "\n";
+        response += "heating_curve_setpoint " + String(heatingCurve(room_setpoint)) + "\n";
+    }
     response += "room_temperature_age_seconds " + String(age == ULONG_MAX ? -1L : (long)(age / 1000)) + "\n";
+    response += "ha_contact_age_seconds " + String(haAge == ULONG_MAX ? -1L : (long)(haAge / 1000)) + "\n";
     unsigned long oage = outdoorTemperatureAgeMs();
     response += "outdoor_temperature " + String(outdoor_temperature) + "\n";
     response += "outdoor_temperature_age_seconds " + String(oage == ULONG_MAX ? -1L : (long)(oage / 1000)) + "\n";
     response += "weather_compensation_active " + String(outdoorTemperatureFresh() ? 1 : 0) + "\n";
-    response += "heating_curve_setpoint " + String(heatingCurve(room_setpoint)) + "\n";
     response += "boiler_status " + String(boiler_status) + "\n";
-    response += "ch_enabled " + String(CHEnabled) + "\n";
+    response += "ch_enabled " + String(radiators_requested ? 1 : 0) + "\n";  // HA "Central Heating Enabled" sensor
     response += "ch_active " + String(chActive() ? 1 : 0) + "\n";
     response += "radiator_demand " + String(radiatorDemand() ? 1 : 0) + "\n";
     response += "floor_enabled " + String(floor_enabled ? 1 : 0) + "\n";
@@ -637,6 +641,21 @@ void handleRoomTemperature() {
     }
     Log.println(">>> Room temperature updated: " + String(t));
     setRoomTemperature(t);
+    markHaContact();
+    server.send(200, "text/html", String("ok"));
+}
+
+void handleRadiators() {
+    long value;
+    if (!parseIntArg("value", value) || (value != 0 && value != 1)) {
+        sendBadRequest("value must be 0 or 1");
+        return;
+    }
+    if ((value == 1) != radiators_requested) {
+        Log.println(String(">>> Radiators ") + (value == 1 ? "calling for heat" : "idle"));
+    }
+    radiators_requested = value == 1;
+    markHaContact();
     server.send(200, "text/html", String("ok"));
 }
 
@@ -650,6 +669,7 @@ void handleFloor() {
         Log.println(String(">>> Floor heating ") + (value == 1 ? "enabled" : "disabled"));
     }
     floor_enabled = value == 1;
+    markHaContact();
     server.send(200, "text/html", String("ok"));
 }
 
@@ -665,6 +685,7 @@ void handleOutdoorTemperature() {
     }
     Log.println(">>> Outdoor temperature updated: " + String(t));
     setOutdoorTemperature(t);
+    markHaContact();
     server.send(200, "text/html", String("ok"));
 }
 
@@ -827,12 +848,12 @@ void setup(void) {
     server.on("/status", handleStatus);
     server.on("/metrics", handleMetrics);
     server.on("/reset", resetErrors);
-    server.on("/hysteresis", handleHysteresis);
     server.on("/ch_temp", handleCHTemp);
     server.on("/room_setpoint", handleRoomSetpoint);
     server.on("/room_temperature", handleRoomTemperature);
     server.on("/outdoor_temperature", handleOutdoorTemperature);
     server.on("/floor", handleFloor);
+    server.on("/radiators", handleRadiators);
     server.on("/test", []() {
         server.send(200, "text/plain", "this works as well");
         });
@@ -982,17 +1003,17 @@ void handleOpenTherm() {
     ot.process();
 }
 
-// Enters failsafe when no room temperature has arrived for roomTempStaleMs (or none since boot).
-// While in failsafe the CH-enable bit is not sent to the boiler and the PID is held in reset.
+// Enters failsafe when Home Assistant hasn't pushed anything for haStaleMs (or nothing since boot).
+// While in failsafe neither radiators nor floor heat (no CH-enable bit) and the PID is held in reset.
 void updateFailsafe() {
-    bool stale = roomTemperatureAgeMs() > roomTempStaleMs;
+    bool stale = haContactAgeMs() > haStaleMs;
     if (stale == failsafe) return;
     failsafe = stale;
     if (failsafe) {
-        Log.println("FAILSAFE: room temperature is stale, central heating forced off");
+        Log.println("FAILSAFE: no data from Home Assistant, all heating forced off");
         resetPid();
     } else {
-        Log.println("Failsafe cleared: fresh room temperature received");
+        Log.println("Failsafe cleared: Home Assistant is sending data again");
         pid_ts = millis() - pidIntervalMs;  // run the PID on the next tick
     }
 }
@@ -1006,7 +1027,6 @@ void loop(void) {
     if (now - ts >= 1000) {
         ts = now;
         updateFailsafe();
-        if (!failsafe && hysteresis) updateBoilerState(room_setpoint, room_temperature);
     }
     bool rad = radiatorDemand();
     bool floorOn = floorDemand();
