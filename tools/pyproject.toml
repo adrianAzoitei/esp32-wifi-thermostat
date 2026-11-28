@@ -4,5 +4,6 @@ version = "0.1.0"
 description = "Python tooling for debugging and visualizations."
 requires-python = ">=3.15"
 dependencies = [
+    "kaleido>=1.5.2",
     "plotly>=7.2.0",
 ]
