@@ -1,2 +1,6 @@
 **/secrets.h
 .DS_Store
+curves.html
+.venv/
+**/__pycache__
+

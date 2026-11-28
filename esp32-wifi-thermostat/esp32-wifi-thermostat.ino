@@ -6,28 +6,121 @@
 #include <WiFiClient.h>
 #include <WebServer.h>
 #include <ESPmDNS.h>
+#include <WiFiUdp.h>
 #include "time.h"
 
 #include "secrets.h"
 #include "RingBuffer.h"
 #include <OpenTherm.h>
-#include "ATC_MiThermometer.h"
 
 const char* ssid = WIFI_SSID;
 const char* password = WIFI_PASSWORD;
 
-IPAddress metricsServer(192,168,178,209);
-WiFiClient client;
+// Syslog destination (OTel collector -> Loki). Override in secrets.h if needed.
+#ifndef SYSLOG_HOST
+#define SYSLOG_HOST "syslog.home"
+#endif
+#ifndef SYSLOG_PORT
+#define SYSLOG_PORT 514
+#endif
+
+// Collector IP, resolved by a background task so a slow DNS lookup never blocks the
+// OpenTherm loop (the boiler expects a message about every second). 0 = not resolved.
+volatile uint32_t syslog_ip = 0;
+
+void syslogResolveTask(void* param) {
+    for (;;) {
+        IPAddress ip;
+        bool ok = WiFi.status() == WL_CONNECTED && WiFi.hostByName(SYSLOG_HOST, ip) == 1;
+        if (ok) syslog_ip = (uint32_t)ip;
+        // Re-resolve hourly in case the record changes; retry sooner while it fails
+        vTaskDelay(pdMS_TO_TICKS(ok ? 60UL * 60UL * 1000UL : 60UL * 1000UL));
+    }
+}
+
+// Print sink that writes everything to Serial and also sends each complete line as an
+// RFC 5424 syslog message over UDP. Fire-and-forget: lines are dropped (never queued or
+// blocking) while WiFi, DNS or the collector are unavailable.
+class SyslogTee : public Print {
+public:
+    size_t write(uint8_t c) override {
+        Serial.write(c);
+        if (c == '\n') {
+            sendLine();
+        } else if (c != '\r' && len < sizeof(buf) - 1) {
+            buf[len++] = (char)c;
+        }
+        return 1;
+    }
+
+private:
+    char buf[256];
+    size_t len = 0;
+    WiFiUDP udp;
+
+    static int severityFor(const char* msg) {
+        // syslog severities: 4 = warning, 6 = informational
+        if (strstr(msg, "FAILSAFE") || strstr(msg, "Invalid response") || strstr(msg, "Bad request") ||
+            strstr(msg, "Failed") || strstr(msg, "not supported")) return 4;
+        return 6;
+    }
+
+    void sendLine() {
+        buf[len] = '\0';
+        uint32_t ip = syslog_ip;
+        if (len > 0 && ip != 0 && WiFi.status() == WL_CONNECTED) {
+            char ts[24] = "-";  // RFC 5424 NILVALUE until NTP has synced
+            time_t now = time(nullptr);
+            if (now > 1700000000) {
+                struct tm tm;
+                gmtime_r(&now, &tm);
+                strftime(ts, sizeof(ts), "%Y-%m-%dT%H:%M:%SZ", &tm);
+            }
+            // PRI = facility user (1) * 8 + severity
+            if (udp.beginPacket(IPAddress(ip), SYSLOG_PORT)) {
+                udp.printf("<%d>1 %s thermostat thermostat - - - %s", 8 + severityFor(buf), ts, buf);
+                udp.endPacket();
+            }
+        }
+        len = 0;
+    }
+};
+
+SyslogTee Log;
 
 //Master OpenTherm Shield pins configuration
 const int OT_IN_PIN = 21;  //4 for ESP8266 (D2), 21 for ESP32
 const int OT_OUT_PIN = 22; //5 for ESP8266 (D1), 22 for ESP32
 
-// known mac address of mi sensor
-std::vector<std::string> miMacAddresses = { MI_MAC_ADDR };
-ATC_MiThermometer miThermometer(miMacAddresses);
-const int scanTime = 3; // BLE scan time in seconds
-const int ble_poll_frequency = 15; // run a scan every five seconds
+// Room temperature input validation, and the failsafe: if Home Assistant hasn't sent anything
+// (radiators, floor, room or outdoor temperature) for 30 min, nothing heats.
+const float minRoomTemp = -10.0;  // reject room temperature readings outside this range
+const float maxRoomTemp = 40.0;
+const unsigned long haStaleMs = 30UL * 60UL * 1000UL;
+
+// Outdoor temperature (POST /outdoor_temperature) drives the heating curve (weather compensation)
+const float minOutdoorTemp = -40.0;  // reject outdoor readings outside this range
+const float maxOutdoorTemp = 50.0;
+const unsigned long outdoorTempStaleMs = 2UL * 60UL * 60UL * 1000UL;  // older than 2 h -> use fallback
+const float fallbackOutdoorTemp = 0.0;  // assumed outdoor temp when none is fresh (conservative winter value)
+
+// Radiator heating curve (first floor, poorly insulated -> steeper):
+// base water temp = room setpoint + curveSlope * (room setpoint - outdoor) + curveOffset
+// e.g. setpoint 20, slope 1.3: outdoor 10 -> 33 C, outdoor 2 -> 43 C, outdoor -5 -> 52.5 C
+const float curveSlope = 1.3;
+const float curveOffset = 0.0;
+
+// Floor heating curve (ground floor, gentler): floorCurveBase + floorCurveSlope * (20 - outdoor),
+// clamped to floorMinWater..floorMaxWater. e.g. outdoor 10 -> 28 C, 2 -> 30.4 C, -5 -> 32.5 C.
+// The floor unit's thermostatic mixing head (~40 C) caps the floor side when radiators need more.
+const float floorCurveBase = 25.0;
+const float floorCurveSlope = 0.3;
+const float floorMinWater = 25.0;
+const float floorMaxWater = 35.0;
+const float floorOutdoorCutoff = 16.0;  // no floor demand at or above this outdoor temperature
+
+// Controller runs every 30 s: curve + PI trim on the room temperature error
+const unsigned long pidIntervalMs = 30UL * 1000UL;
 
 OpenTherm ot(OT_IN_PIN, OT_OUT_PIN);
 WebServer server(80);
@@ -61,13 +154,15 @@ const char HTTP_SCRIPT_UPDATE[] PROGMEM = "window.setInterval(\"update()\", 3000
 const char HTTP_HEAD_END[] PROGMEM = "</head><body onload=\"attachEvents(1)\"><div style=\"text-align:left;display:inline-block;\">";
 const char HTTP_END[] PROGMEM = "</div></body></html>";
 const char HTTP_INFO[] PROGMEM = "<table width=\"100%\">\
-<tr><th>Central Heating</th><td><label class=\"s\"><input type=\"checkbox\" id=\"0\" {s} /><div class=\"sl\"></div></label></td></tr>\
-<tr><th>Direct bluetooth sensor</th><td><label class=\"s\"><input type=\"checkbox\" id=\"1\" {d} /><div class=\"sl\"></div></label></td></tr>\
+<tr><th>Radiators calling</th><td><label class=\"s\"><input type=\"checkbox\" disabled {s} /><div class=\"sl\"></div></label></td></tr>\
 <tr><th>Cooling</th><td><label class=\"s\"><input type=\"checkbox\" id=\"2\" {c} /><div class=\"sl\"></div></label></td></tr>\
+<tr><th>Failsafe (stale room temp)</th><td><label class=\"s\"><input class=\"e\" type=\"checkbox\" disabled {f} /><div class=\"sl\"></div></label></td></tr>\
+<tr><th>Floor heating</th><td><label class=\"s\"><input type=\"checkbox\" disabled {fl} /><div class=\"sl\"></div></label></td></tr>\
 <tr><th>Fault</th><td><label class=\"s\"><input class=\"e\" type=\"checkbox\" disabled {0} /><div class=\"sl\"></div></label></td></tr>\
 <tr><th>Diagnostic</th><td><label class=\"s\"><input class=\"e\" type=\"checkbox\" disabled {6} /><div class=\"sl\"></div></label></td></tr>\
 <tr><th>CH temperature</th><td><div class=\"p\"><div style=\"width:{t}%\">&nbsp;</div><span>{t} &#8451;</span></div></td></tr>\
 <tr><th>Relative Modulation Level</th><td width=\"86px\"><div class=\"p\"><div style=\"width:{m}%\">&nbsp;</div><span>{m} %</span></div></td></tr>\
+<tr><th>CH Water Pressure</th><td><div class=\"p\"><div style=\"width:{pw}%\">&nbsp;</div><span>{pv}</span></div></td></tr>\
 <tr><th>Room Temperature</th><td><div class=\"p\"><div style=\"width:{rp}%\">&nbsp;</div><span>{r} &#8451;</span></div></td></tr>\
 </table><input type=\"hidden\" id=\"rsp\" value=\"{rsp}\"/>";
 
@@ -77,128 +172,231 @@ OpenThermMessageID requests[] = {
   OpenThermMessageID::TSet,
   OpenThermMessageID::Tboiler,
   OpenThermMessageID::RelModLevel,
+  OpenThermMessageID::CHPressure,  // polled every pressurePollCycles cycles, dropped if unsupported
 };
-const byte requests_count = sizeof(requests) / sizeof(uint8_t);
+const byte requests_count = sizeof(requests) / sizeof(requests[0]);
 
 #define MASTER_STATUS_CH_ENABLED 0x1
-#define DIRECT_BLUETOOTH_ENABLED 0x2
+// 0x2 was "direct bluetooth sensor"; BLE support was removed and the bit is now ignored
 #define MASTER_STATUS_COOLING_ENABLED 0x4
 
-uint8_t CHEnabled = 0, DirectBluetoothEnabled = 0, CoolingEnabled = 0;
+uint8_t CoolingEnabled = 0;
 
 uint8_t boiler_status = 0;
 float ch_temperature = 0;
 float ch_setpoint = 0;
-float room_temperature = 18;
 float room_setpoint = 18;
+
+// Room temperature is pushed over HTTP (POST /room_temperature)
+float room_temperature = 18;
+unsigned long room_temperature_ms = 0;     // millis() of last accepted reading
+bool room_temperature_received = false;    // false until the first reading after boot
+bool failsafe = false;                     // true while HA has been silent for haStaleMs; nothing heats
+
+// Last contact from Home Assistant (any of /radiators, /floor, /room_temperature, /outdoor_temperature)
+unsigned long ha_contact_ms = 0;
+bool ha_contact_received = false;          // false until HA's first push after boot
+
+// Radiator demand (POST /radiators): set by HA when any radiator valve is calling for heat.
+// While false, the room temperature/setpoint are "not applicable" (omitted from /metrics).
+bool radiators_requested = false;
 float modulation_level = 0;
+
+// CH water pressure (OpenTherm ID 18). Not every boiler implements it.
+float ch_pressure = 0;
+bool ch_pressure_valid = false;        // true once the boiler has answered with a pressure
+bool pressure_supported = true;        // set false after repeated "unknown data id" answers
+uint8_t pressure_failures = 0;
+const uint8_t pressureMaxFailures = 3;
+const unsigned long pressurePollCycles = 10;  // pressure changes slowly; poll every 10th cycle
+unsigned long ot_cycle = 0;                   // completed OpenTherm request cycles
 unsigned long marked_min = 0;
 
-bool hysteresis = true;
-float threshold = 0.2;  // margin
-float restartDelta = 0.5;  // prevents rapid switching
+// Outdoor temperature state
+float outdoor_temperature = fallbackOutdoorTemp;
+unsigned long outdoor_temperature_ms = 0;
+bool outdoor_temperature_received = false;
 
-float Kp = 30.0;         // Proportional gain
-float Ki = 0.1;          // Integral gain
-float Kd = 5.0;          // Derivative gain
+// Floor heating enabled (POST /floor, mirrors HA's floor pump switch). Off until HA pushes it.
+bool floor_enabled = false;
+
+// PI trim on top of the heating curve (units: water C per room C, per room C*s)
+float Kp = 5.0;          // 1 C below setpoint -> +5 C water
+float Ki = 0.002;        // 1 C below setpoint for 1 h -> +7.2 C water
+float Kd = 0.0;          // derivative unused: room temperature changes too slowly to help
+const float maxTrimI = 10.0;  // integral term limited to +/- this many C
 float P = 0.0;
 float I = 0.0;
 float D = 0.0;
+float curve = 0.0;       // last heating-curve base value (for metrics)
 
 float output = 0.0;
 
-float prev_error = 0.0;
 float integral = 0.0;
-unsigned long last_time = 0;
+float prev_room_temperature = 0.0;
+bool pid_initialized = false;  // false -> next PID step skips the derivative (no previous sample)
 
-const float minWaterTemp = 15.0;  // Minimum allowed boiler temp
-const float maxWaterTemp = 70.0;  // Maximum allowed boiler temp
+const float minWaterTemp = 25.0;  // lowest useful flow temp while heating (only sent while CH is active)
+const float maxWaterTemp = 55.0;  // keep return water low enough for the boiler to condense
 
-unsigned long ts = 0, new_ts = 0; //timestamp
-unsigned long ble_ts = 0, new_ble_ts = 0; //timestamp
+unsigned long ts = 0;      // last 1 s housekeeping tick
+unsigned long pid_ts = 0;  // last PID step
 
 RingBuffer<ChartItem, 300> chart_items;
 byte req_idx = 0;
 ChartItem* curr_item = NULL;
 
-// NTP server to request epoch time
-const char* ntpServer = "pool.ntp.org";
-// Variable to save current epoch time
-unsigned long epochTime; 
-// Function that gets current epoch time
-unsigned long getTime() {
-  time_t now;
-  struct tm timeinfo;
-  if (!getLocalTime(&timeinfo)) {
-    //Serial.println("Failed to obtain time");
-    return(0);
-  }
-  time(&now);
-  return now;
-}
-
-void ICACHE_RAM_ATTR handleInterrupt() {
+void IRAM_ATTR handleInterrupt() {
     ot.handleInterrupt();
 }
 
-float getTemperature() {
-  if (DirectBluetoothEnabled == 1) {
-    miThermometer.resetData();
-  
-    // Get sensor data - run BLE scan for <scanTime>
-    unsigned found = miThermometer.getData(scanTime);
-
-    if (miThermometer.data[0].valid) {
-      Serial.printf("%.2f°C\n", miThermometer.data[0].temperature/100.0);
-      Serial.println();
-      // Delete results from BLEScan buffer to release memory
-      miThermometer.clearScanResults();
-      return miThermometer.data[0].temperature / 100.0;
-    } else {
-      Serial.println("Mi sensor not found during this scan.");
-    }
-    Serial.println();
-  } else {
-    Serial.println("Using external API temperature source.");
-  }
-  return room_temperature;
+bool isValidRoomTemperature(float t) {
+    return !isnan(t) && t >= minRoomTemp && t <= maxRoomTemp;
 }
 
+void setRoomTemperature(float t) {
+    room_temperature = t;
+    room_temperature_ms = millis();
+    room_temperature_received = true;
+}
+
+// Milliseconds since the last accepted room temperature reading, or ULONG_MAX if none since boot.
+unsigned long roomTemperatureAgeMs() {
+    return room_temperature_received ? millis() - room_temperature_ms : ULONG_MAX;
+}
+
+void markHaContact() {
+    ha_contact_ms = millis();
+    ha_contact_received = true;
+}
+
+// Milliseconds since Home Assistant last pushed anything, or ULONG_MAX if nothing since boot.
+unsigned long haContactAgeMs() {
+    return ha_contact_received ? millis() - ha_contact_ms : ULONG_MAX;
+}
+
+bool isValidOutdoorTemperature(float t) {
+    return !isnan(t) && t >= minOutdoorTemp && t <= maxOutdoorTemp;
+}
+
+void setOutdoorTemperature(float t) {
+    outdoor_temperature = t;
+    outdoor_temperature_ms = millis();
+    outdoor_temperature_received = true;
+}
+
+unsigned long outdoorTemperatureAgeMs() {
+    return outdoor_temperature_received ? millis() - outdoor_temperature_ms : ULONG_MAX;
+}
+
+// True when a fresh outdoor temperature is available; otherwise the curve uses fallbackOutdoorTemp.
+bool outdoorTemperatureFresh() {
+    return outdoorTemperatureAgeMs() <= outdoorTempStaleMs;
+}
+
+// Outdoor temperature used by the curves: the latest pushed value, or the fallback when stale
+float effectiveOutdoorTemperature() {
+    return outdoorTemperatureFresh() ? outdoor_temperature : fallbackOutdoorTemp;
+}
+
+float heatingCurve(float setpoint) {
+    return setpoint + curveSlope * (setpoint - effectiveOutdoorTemperature()) + curveOffset;
+}
+
+float floorCurve() {
+    float t = floorCurveBase + floorCurveSlope * (20.0f - effectiveOutdoorTemperature());
+    return constrain(t, floorMinWater, floorMaxWater);
+}
+
+// Heat demands. Both are blocked by the failsafe: if HA goes silent, nothing heats.
+bool radiatorDemand() {
+    return radiators_requested && !failsafe;  // HA: any radiator valve calling for heat
+}
+
+bool floorDemand() {
+    // floor_enabled mirrors HA's floor pump switch; it defaults to off until HA has pushed it
+    return floor_enabled && !failsafe && effectiveOutdoorTemperature() < floorOutdoorCutoff;
+}
+
+bool chActive() {
+    return radiatorDemand() || floorDemand();
+}
+
+void resetPid() {
+    P = 0.0;
+    I = 0.0;
+    D = 0.0;
+    integral = 0.0;
+    pid_initialized = false;
+}
+
+// Water setpoint = heating curve (from outdoor temp) + PI trim on the room error, clamped.
+// Only called while CH is active, so the integral only learns from real heating periods.
 float computeBoilerWaterSetpoint(float setpoint, float roomTemp, float dt) {
 
-    float error = setpoint - roomTemp;  // Temperature difference
-    // Anti-windup: Stop integrating if no heating is needed
-    if (error < 0) {
-      integral = 0;
-    } else {
-      integral += error * dt;  // Accumulate error
+    float error = setpoint - roomTemp;  // positive = room too cold
+    curve = heatingCurve(setpoint);
+
+    // Derivative on measurement (not error), so a setpoint change doesn't cause a spike
+    float derivative = pid_initialized ? -(roomTemp - prev_room_temperature) / dt : 0.0f;
+    prev_room_temperature = roomTemp;
+    pid_initialized = true;
+
+    P = Kp * error;
+    D = Kd * derivative;
+
+    // Anti-windup: don't integrate further into a limit the output is already pinned at
+    float unclamped = curve + P + Ki * integral + D;
+    bool pushingHigh = unclamped >= maxWaterTemp && error > 0;
+    bool pushingLow = unclamped <= minWaterTemp && error < 0;
+    if (!pushingHigh && !pushingLow) {
+        integral += error * dt;
     }
-    float derivative = (error - prev_error) / dt;
-    prev_error = error;
+    if (Ki > 0) {
+        integral = constrain(integral, -maxTrimI / Ki, maxTrimI / Ki);
+    }
+    I = Ki * integral;
 
-    P = (Kp * error);
-    I = (Ki * integral);
-    D = (Kd * derivative);
+    output = constrain(curve + P + I + D, minWaterTemp, maxWaterTemp);
 
-    float out = P + I + D;
-    
-    // Clamp output to valid water temperature range
-    output = constrain(out, minWaterTemp, maxWaterTemp);
-
-    Serial.println("room setpoint:" + String(setpoint) + " room temperature=" + String(roomTemp) + " dt=" + String(dt) + " boiler setpoint=" + String(output) + " P=" + String(P) + " I=" + String(I) + " D=" + String(D));
+    Log.println("room setpoint:" + String(setpoint) + " room temperature=" + String(roomTemp)
+        + " outdoor=" + (outdoorTemperatureFresh() ? String(outdoor_temperature) : String("n/a"))
+        + " curve=" + String(curve) + " P=" + String(P) + " I=" + String(I) + " D=" + String(D)
+        + " boiler setpoint=" + String(output));
 
     return output;
 }
 
 
-void updateBoilerState(float setpoint, float roomTemp) {
-    if (CHEnabled == 1 && roomTemp >= setpoint - threshold) {
-        // Turn off the boiler if the temperature is within the desired range
-        CHEnabled = 0;
-    } else if (CHEnabled == 0 && roomTemp <= setpoint - restartDelta) {
-        // Turn the boiler back on only if temperature drops significantly
-        CHEnabled = 1;
-    }
+// Parses request arg `name` as a float. Returns false if missing, empty, or not entirely numeric
+// (String::toFloat() silently returns 0 for garbage, which would e.g. set the room temp to 0 °C).
+bool parseFloatArg(const char* name, float& out) {
+    if (!server.hasArg(name)) return false;
+    String s = server.arg(name);
+    s.trim();
+    if (s.isEmpty()) return false;
+    char* end;
+    float v = strtof(s.c_str(), &end);
+    if (end == s.c_str() || *end != '\0' || isnan(v) || isinf(v)) return false;
+    out = v;
+    return true;
+}
+
+bool parseIntArg(const char* name, long& out) {
+    if (!server.hasArg(name)) return false;
+    String s = server.arg(name);
+    s.trim();
+    if (s.isEmpty()) return false;
+    char* end;
+    long v = strtol(s.c_str(), &end, 10);
+    if (end == s.c_str() || *end != '\0') return false;
+    out = v;
+    return true;
+}
+
+void sendBadRequest(const String& msg) {
+    Log.println(">>> Bad request on " + server.uri() + ": " + msg);
+    server.send(400, "text/plain", msg);
 }
 
 void handleNotFound() {
@@ -231,27 +429,36 @@ String getInfo() {
 
     String page = FPSTR(HTTP_INFO);
     page.replace("{0}", bitRead(boiler_status, 0) ? "checked=\"checked\"" : "");
-    page.replace("{s}", CHEnabled ? "checked=\"checked\"" : "");
-    page.replace("{d}", DirectBluetoothEnabled ? "checked=\"checked\"" : "");
+    page.replace("{s}", radiators_requested ? "checked=\"checked\"" : "");
     page.replace("{c}", CoolingEnabled ? "checked=\"checked\"" : "");
+    page.replace("{fl}", floorDemand() ? "checked=\"checked\"" : "");
+    page.replace("{f}", failsafe ? "checked=\"checked\"" : "");
     page.replace("{6}", bitRead(boiler_status, 6) ? "checked=\"checked\"" : "");
 
     page.replace("{t}", String(ch_temperature));
     page.replace("{m}", String(modulation_level));
-    page.replace("{r}", String(room_temperature));
-    page.replace("{rp}", String(room_temperature <= 25 ? room_temperature * 4 : 25));
+    // Pressure bar: 0-3 bar full scale (typical sealed system runs 1-2 bar)
+    page.replace("{pw}", String(ch_pressure_valid ? constrain(ch_pressure / 3.0f * 100.0f, 0.0f, 100.0f) : 0.0f));
+    page.replace("{pv}", ch_pressure_valid ? String(ch_pressure) + " bar"
+                                          : String(pressure_supported ? "waiting..." : "not supported"));
+    // Room temperature only means something while a radiator is calling (it's the leader room)
+    page.replace("{r}", radiators_requested ? String(room_temperature) : String("n/a"));
+    page.replace("{rp}", String(radiators_requested ? constrain(room_temperature * 4, 0.0f, 100.0f) : 0.0f));  // bar width %, 25 °C = full
     page.replace("{rsp}", String(room_setpoint));
     page.replace("{u}", uptime);
     return page;
 }
 
 void handleInfo() {
-    Serial.println(">>> Info request");
-    String tStr = server.arg("value");
-    if (!tStr.isEmpty())
+    Log.println(">>> Info request");
+    if (server.hasArg("value"))
     {
-        float t = tStr.toFloat();
-        Serial.println(">>> Room Setpoint request: " + String(t));
+        float t;
+        if (!parseFloatArg("value", t)) {
+            sendBadRequest("value must be a number");
+            return;
+        }
+        Log.println(">>> Room Setpoint request: " + String(t));
         updateRoomSetpointRequest(t);
     }
     server.send(200, "text/html", getInfo() + getChart());
@@ -284,37 +491,59 @@ void handleMessage() {
     unsigned int data = server.arg("data").toInt();
     unsigned long msg = ot.buildRequest((OpenThermMessageType)type, (OpenThermMessageID)id, data);
     unsigned long response = ot.sendRequest(msg);
-    Serial.println("Msg: type=" + String(type) + ", id=" + String(id) + ", data=" + String(data) + " Req: " + String(msg) + " Resp: " + String(response));
+    Log.println("Msg: type=" + String(type) + ", id=" + String(id) + ", data=" + String(data) + " Req: " + String(msg) + " Resp: " + String(response));
     server.send(200, "text/html", String(response));
 }
 
 void updateStatus(byte status) {
-    CHEnabled = (status & MASTER_STATUS_CH_ENABLED) ? 1 : 0;
-    DirectBluetoothEnabled = (status & DIRECT_BLUETOOTH_ENABLED) ? 1 : 0;
+    // Bit 0 (CH) is ignored: radiator demand comes only from Home Assistant (POST /radiators)
     CoolingEnabled = (status & MASTER_STATUS_COOLING_ENABLED) ? 1 : 0;
 }
 
 void handleStatus() {
-    byte status = server.arg("value").toInt();
-    Serial.println(">>> Status request: " + String(status, BIN));
+    long value;
+    if (!parseIntArg("value", value) || value < 0 || value > 255) {
+        sendBadRequest("value must be an integer bitmask 0-255");
+        return;
+    }
+    byte status = (byte)value;
+    Log.println(">>> Status request: " + String(status, BIN));
     updateStatus(status);
     server.send(200, "text/html", String("ok"));
 }
 
-void handleHysteresis() {
-    hysteresis = !hysteresis;
-    server.send(200, "text/html", String("ok"));
-}
-
 void handleMetrics() {
+    unsigned long age = roomTemperatureAgeMs();
+    unsigned long haAge = haContactAgeMs();
     String response = "";
-    response += "boiler_setpoint " + String(ch_setpoint) + "\n";
+    // Report 0 while CH is inactive: the TSet still sent to the boiler is irrelevant then
+    response += "boiler_setpoint " + String(chActive() ? ch_setpoint : 0.0f) + "\n";
     response += "boiler_temperature " + String(ch_temperature) + "\n";
     response += "modulation_level " + String(modulation_level) + "\n";
-    response += "room_setpoint " + String(room_setpoint) + "\n";
-    response += "room_temperature " + String(room_temperature) + "\n";
+    // Only reported once the boiler has answered, so graphs don't dip to 0 bar
+    if (ch_pressure_valid) response += "ch_pressure_bar " + String(ch_pressure) + "\n";
+    response += "ch_pressure_supported " + String(pressure_supported ? 1 : 0) + "\n";
+    // Room values (leader room) only exist while a radiator is calling; omitted otherwise, so
+    // Grafana shows a gap and HA's REST sensors read "unknown"
+    if (radiators_requested) {
+        response += "room_setpoint " + String(room_setpoint) + "\n";
+        response += "room_temperature " + String(room_temperature) + "\n";
+        response += "heating_curve_setpoint " + String(heatingCurve(room_setpoint)) + "\n";
+    }
+    response += "room_temperature_age_seconds " + String(age == ULONG_MAX ? -1L : (long)(age / 1000)) + "\n";
+    response += "ha_contact_age_seconds " + String(haAge == ULONG_MAX ? -1L : (long)(haAge / 1000)) + "\n";
+    unsigned long oage = outdoorTemperatureAgeMs();
+    response += "outdoor_temperature " + String(outdoor_temperature) + "\n";
+    response += "outdoor_temperature_age_seconds " + String(oage == ULONG_MAX ? -1L : (long)(oage / 1000)) + "\n";
+    response += "weather_compensation_active " + String(outdoorTemperatureFresh() ? 1 : 0) + "\n";
     response += "boiler_status " + String(boiler_status) + "\n";
-    response += "ch_enabled " + String(CHEnabled) + "\n";
+    response += "ch_enabled " + String(radiators_requested ? 1 : 0) + "\n";  // HA "Central Heating Enabled" sensor
+    response += "ch_active " + String(chActive() ? 1 : 0) + "\n";
+    response += "radiator_demand " + String(radiatorDemand() ? 1 : 0) + "\n";
+    response += "floor_enabled " + String(floor_enabled ? 1 : 0) + "\n";
+    response += "floor_demand " + String(floorDemand() ? 1 : 0) + "\n";
+    response += "floor_curve_setpoint " + String(floorCurve()) + "\n";
+    response += "failsafe " + String(failsafe ? 1 : 0) + "\n";
     response += "pid_p " + String(P) + "\n";
     response += "pid_i " + String(I) + "\n";
     response += "pid_d " + String(D) + "\n";
@@ -324,10 +553,7 @@ void handleMetrics() {
 }
 
 void resetErrors() {
-  P = 0.0;
-  I = 0.0;
-  integral = 0.0;
-  D = 0.0;
+  resetPid();
   server.send(200, "text/html", String("ok"));
 }
 
@@ -338,8 +564,12 @@ void updateCHTempRequest(float t) {
 }
 
 void handleCHTemp() {
-    byte t = server.arg("value").toInt();
-    Serial.println(">>> CH Temp request: " + String(t));
+    float t;
+    if (!parseFloatArg("value", t)) {
+        sendBadRequest("value must be a number");
+        return;
+    }
+    Log.println(">>> CH Temp request: " + String(t));
     updateCHTempRequest(t);
     server.send(200, "text/html", String("ok"));
 }
@@ -388,26 +618,75 @@ void updateRoomSetpointRequest(float t) {
     room_setpoint = t;
 }
 
-void updateRoomTemperature(float t) {
-    room_temperature = t;
-}
-
 void handleRoomSetpoint() {
-    float t = server.arg("value").toFloat();
-    Serial.println(">>> Room Setpoint request: " + String(t));
+    float t;
+    if (!parseFloatArg("value", t)) {
+        sendBadRequest("value must be a number");
+        return;
+    }
+    Log.println(">>> Room Setpoint request: " + String(t));
     updateRoomSetpointRequest(t);
     server.send(200, "text/html", String("ok"));
 }
 
 void handleRoomTemperature() {
-  if (DirectBluetoothEnabled == 1) {
-    Serial.println("WARNING: Please disable direct Bluetooth sensing before using this feature!");
-  } else {
-    float t = server.arg("value").toFloat();
-    Serial.println(">>> Room temperature updated: " + String(t));
-    updateRoomTemperature(t);
+    float t;
+    if (!parseFloatArg("value", t)) {
+        sendBadRequest("value must be a number");
+        return;
+    }
+    if (!isValidRoomTemperature(t)) {
+        sendBadRequest("value out of range (" + String(minRoomTemp) + " to " + String(maxRoomTemp) + ")");
+        return;
+    }
+    Log.println(">>> Room temperature updated: " + String(t));
+    setRoomTemperature(t);
+    markHaContact();
     server.send(200, "text/html", String("ok"));
-  }
+}
+
+void handleRadiators() {
+    long value;
+    if (!parseIntArg("value", value) || (value != 0 && value != 1)) {
+        sendBadRequest("value must be 0 or 1");
+        return;
+    }
+    if ((value == 1) != radiators_requested) {
+        Log.println(String(">>> Radiators ") + (value == 1 ? "calling for heat" : "idle"));
+    }
+    radiators_requested = value == 1;
+    markHaContact();
+    server.send(200, "text/html", String("ok"));
+}
+
+void handleFloor() {
+    long value;
+    if (!parseIntArg("value", value) || (value != 0 && value != 1)) {
+        sendBadRequest("value must be 0 or 1");
+        return;
+    }
+    if ((value == 1) != floor_enabled) {
+        Log.println(String(">>> Floor heating ") + (value == 1 ? "enabled" : "disabled"));
+    }
+    floor_enabled = value == 1;
+    markHaContact();
+    server.send(200, "text/html", String("ok"));
+}
+
+void handleOutdoorTemperature() {
+    float t;
+    if (!parseFloatArg("value", t)) {
+        sendBadRequest("value must be a number");
+        return;
+    }
+    if (!isValidOutdoorTemperature(t)) {
+        sendBadRequest("value out of range (" + String(minOutdoorTemp) + " to " + String(maxOutdoorTemp) + ")");
+        return;
+    }
+    Log.println(">>> Outdoor temperature updated: " + String(t));
+    setOutdoorTemperature(t);
+    markHaContact();
+    server.send(200, "text/html", String("ok"));
 }
 
 uint16_t getTChartValue(uint8_t t)
@@ -505,7 +784,7 @@ String getChart() {
     addRoomTemperature(out, buf);
     addRoomSetpoint(out, buf);
     out += "</g>";
-    out += F("<text x=\"0\" y=\"296\" fill=\"#59922b\">Room Thermperature</text>");
+    out += F("<text x=\"0\" y=\"296\" fill=\"#59922b\">Room Temperature</text>");
 
 
     out += "</g>";
@@ -525,7 +804,7 @@ String getChart() {
 }
 
 void handleChart() {
-    Serial.println(">>> Chart request");
+    Log.println(">>> Chart request");
     server.sendHeader("Cache-Control", "no-cache, no-store, must-revalidate");
     server.sendHeader("Pragma", "no-cache");
     server.sendHeader("Expires", "-1");
@@ -539,24 +818,28 @@ void setup(void) {
     Serial.begin(115200);
     WiFi.mode(WIFI_STA);
     WiFi.begin(ssid, password);
-    Serial.println("");
+    Log.println("");
 
     // Wait for connection
     while (WiFi.status() != WL_CONNECTED) {
         delay(500);
-        Serial.print(".");
+        Log.print(".");
     }
-    configTime(0, 0, ntpServer);
 
-    Serial.println("");
-    Serial.print("Connected to ");
-    Serial.println(ssid);
-    Serial.print("IP address: ");
-    Serial.println(WiFi.localIP());
+    Log.println("");
+    Log.print("Connected to ");
+    Log.println(ssid);
+    Log.print("IP address: ");
+    Log.println(WiFi.localIP());
 
     if (MDNS.begin("thermostat")) {
-        Serial.println("MDNS responder started");
+        Log.println("MDNS responder started");
     }
+
+    // UTC time for syslog timestamps (SNTP syncs in the background)
+    configTime(0, 0, "pool.ntp.org");
+    // Resolve the syslog collector off the main loop
+    xTaskCreate(syslogResolveTask, "syslog-dns", 4096, NULL, 1, NULL);
 
     server.on("/", handleRoot);
     server.on("/info", handleInfo);
@@ -565,10 +848,12 @@ void setup(void) {
     server.on("/status", handleStatus);
     server.on("/metrics", handleMetrics);
     server.on("/reset", resetErrors);
-    server.on("/hysteresis", handleHysteresis);
     server.on("/ch_temp", handleCHTemp);
     server.on("/room_setpoint", handleRoomSetpoint);
     server.on("/room_temperature", handleRoomTemperature);
+    server.on("/outdoor_temperature", handleOutdoorTemperature);
+    server.on("/floor", handleFloor);
+    server.on("/radiators", handleRadiators);
     server.on("/test", []() {
         server.send(200, "text/plain", "this works as well");
         });
@@ -576,24 +861,35 @@ void setup(void) {
     server.onNotFound(handleNotFound);
 
     server.begin();
-    Serial.println("HTTP server started");
+    Log.println("HTTP server started");
 
     ot.begin(handleInterrupt, processResponse);
     marked_min = millis() / 60000;
 
-    miThermometer.begin();
-    room_temperature = getTemperature();
+    // Starts in failsafe (CH off) until the first room temperature is POSTed to /room_temperature
+    updateFailsafe();
     ts = millis();
+    pid_ts = ts;
 }
 
 
 void processResponse(unsigned long response, OpenThermResponseStatus status) {
     if (!ot.isValidResponse(response)) {
-        Serial.println("Invalid response: " + String(response, HEX) + ", status=" + OpenTherm::statusToString(ot.getLastResponseStatus()));
+        byte bad_id = (response >> 16) & 0xFF;
+        // The boiler answered (not a timeout) but rejected the pressure request -> likely unsupported
+        if (response != 0 && (OpenThermMessageID)bad_id == OpenThermMessageID::CHPressure && pressure_supported) {
+            if (++pressure_failures >= pressureMaxFailures) {
+                pressure_supported = false;
+                ch_pressure_valid = false;
+                Log.println("CH pressure (OpenTherm ID 18) not supported by this boiler; no longer requesting it");
+                return;
+            }
+        }
+        Log.println("Invalid response: " + String(response, HEX) + ", status=" + OpenTherm::statusToString(ot.getLastResponseStatus()));
         return;
     }
     if (curr_item == NULL) {
-        Serial.println("Failed to process response: " + String(response, HEX));
+        Log.println("Failed to process response: " + String(response, HEX));
         return;
     }
     float t;
@@ -603,34 +899,40 @@ void processResponse(unsigned long response, OpenThermResponseStatus status) {
     case OpenThermMessageID::Status:
         boiler_status = response & 0xFF;
         curr_item->status = boiler_status;
-        Serial.println("Boiler status: " + String(boiler_status, BIN));
+        Log.println("Boiler status: " + String(boiler_status, BIN));
         break;
     case OpenThermMessageID::TSet:
         t = (response & 0xFFFF) / 256.0;
         updateCHTempRequest(t);
-        Serial.println("Set CH temp: " + String(t));
+        Log.println("Set CH temp: " + String(t));
         break;
     case OpenThermMessageID::Tboiler:
         ch_temperature = (response & 0xFFFF) / 256.0;
         curr_item->ch_temperature = ch_temperature;
-        Serial.println("CH temp: " + String(ch_temperature));
+        Log.println("CH temp: " + String(ch_temperature));
         break;
     case OpenThermMessageID::RelModLevel:
         modulation_level = (response & 0xFFFF) / 256.0;
         curr_item->modulation = modulation_level;
-        Serial.println("Modulation level: " + String(modulation_level));
+        Log.println("Modulation level: " + String(modulation_level));
+        break;
+    case OpenThermMessageID::CHPressure:
+        ch_pressure = ot.getFloat(response);
+        ch_pressure_valid = true;
+        pressure_failures = 0;
+        Log.println("CH pressure: " + String(ch_pressure) + " bar");
         break;
     default:
-        Serial.println("Response: " + String(response, HEX) + ", id=" + String(id));
+        Log.println("Response: " + String(response, HEX) + ", id=" + String(id));
     }
 }
 
 void clearItem(ChartItem* item)
 {
-    curr_item->status = 0;
-    curr_item->ch_temperature = 0;
-    curr_item->room_temperature = 0;
-    curr_item->modulation = 0;
+    item->status = 0;
+    item->ch_temperature = 0;
+    item->room_temperature = 0;
+    item->modulation = 0;
 }
 
 unsigned int buildRequest(byte req_idx)
@@ -641,15 +943,18 @@ unsigned int buildRequest(byte req_idx)
     {
     case OpenThermMessageID::Status:
         status = 0;
-        if (CHEnabled) status |= MASTER_STATUS_CH_ENABLED;
+        if (chActive()) status |= MASTER_STATUS_CH_ENABLED;
         status <<= 8;
         return ot.buildRequest(OpenThermMessageType::READ, OpenThermMessageID::Status, status);
     case OpenThermMessageID::TSet:
-        return ot.buildRequest(OpenThermMessageType::WRITE, OpenThermMessageID::TSet, ((uint16_t)ch_setpoint) << 8);
+        // f8.8 fixed point: send fractional degrees too, not just whole ones
+        return ot.buildRequest(OpenThermMessageType::WRITE, OpenThermMessageID::TSet, (uint16_t)(ch_setpoint * 256.0f));
     case OpenThermMessageID::Tboiler:
         return ot.buildRequest(OpenThermMessageType::READ, OpenThermMessageID::Tboiler, 0);
     case OpenThermMessageID::RelModLevel:
         return ot.buildRequest(OpenThermMessageType::READ, OpenThermMessageID::RelModLevel, 0);
+    case OpenThermMessageID::CHPressure:
+        return ot.buildRequest(OpenThermMessageType::READ, OpenThermMessageID::CHPressure, 0);
     }
     return 0;
 }
@@ -679,32 +984,72 @@ void handleOpenTherm() {
         }
         if (curr_item == NULL) return;
 
-        unsigned int request = buildRequest(req_idx);
-        ot.sendRequestAync(request);
-        //Serial.println("Request: " + String(request, HEX));
-        req_idx++;
+        // Pressure is only requested every pressurePollCycles cycles, and not at all once unsupported
+        if (requests[req_idx] == OpenThermMessageID::CHPressure &&
+            (!pressure_supported || ot_cycle % pressurePollCycles != 0)) {
+            req_idx++;
+        }
+        if (req_idx < requests_count) {
+            unsigned int request = buildRequest(req_idx);
+            ot.sendRequestAync(request);
+            //Log.println("Request: " + String(request, HEX));
+            req_idx++;
+        }
         if (req_idx >= requests_count) {
-            req_idx = 0;
+            req_idx = 0;  // next call starts a new cycle (and chart item)
+            ot_cycle++;
         }
     }
     ot.process();
 }
 
+// Enters failsafe when Home Assistant hasn't pushed anything for haStaleMs (or nothing since boot).
+// While in failsafe neither radiators nor floor heat (no CH-enable bit) and the PID is held in reset.
+void updateFailsafe() {
+    bool stale = haContactAgeMs() > haStaleMs;
+    if (stale == failsafe) return;
+    failsafe = stale;
+    if (failsafe) {
+        Log.println("FAILSAFE: no data from Home Assistant, all heating forced off");
+        resetPid();
+    } else {
+        Log.println("Failsafe cleared: Home Assistant is sending data again");
+        pid_ts = millis() - pidIntervalMs;  // run the PID on the next tick
+    }
+}
+
 void loop(void) {
-    epochTime = getTime();
     handleOpenTherm();
     server.handleClient();
 
-    new_ts = millis();
-    new_ble_ts = new_ts;
-    if (new_ble_ts - ble_ts > ble_poll_frequency * 1000) {
-        room_temperature = getTemperature();
-        ble_ts = new_ble_ts;
-      }
-    if (new_ts - ts > 1000) {
-        float dt = (new_ts - ts) / 1000.0;
-        ts = new_ts;
-        ch_setpoint = computeBoilerWaterSetpoint(room_setpoint, room_temperature, dt);
-        if (hysteresis) updateBoilerState(room_setpoint, room_temperature);
+    static int lastDemand = -1;
+    unsigned long now = millis();
+    if (now - ts >= 1000) {
+        ts = now;
+        updateFailsafe();
+    }
+    bool rad = radiatorDemand();
+    bool floorOn = floorDemand();
+    int demand = (rad ? 2 : 0) | (floorOn ? 1 : 0);
+    if (demand != lastDemand) {
+        // Demand changed (e.g. CH just switched on, or radiators joined the floor):
+        // compute a fresh water setpoint right away
+        if (demand != 0) pid_ts = now - pidIntervalMs;
+        Log.println(String("Heat demand: radiators=") + (rad ? "on" : "off") + " floor=" + (floorOn ? "on" : "off"));
+        lastDemand = demand;
+    }
+    if (demand != 0 && now - pid_ts >= pidIntervalMs) {
+        // Cap dt so a long gap (e.g. leaving failsafe) can't dump a huge step into the integral
+        float dt = min(now - pid_ts, pidIntervalMs) / 1000.0;
+        pid_ts = now;
+        if (rad) {
+            // The PI only runs for radiator demand, so its integral learns only from radiator periods
+            float radSetpoint = computeBoilerWaterSetpoint(room_setpoint, room_temperature, dt);
+            ch_setpoint = floorOn ? max(radSetpoint, floorCurve()) : radSetpoint;
+        } else {
+            ch_setpoint = floorCurve();
+            Log.println("floor only: outdoor=" + String(effectiveOutdoorTemperature())
+                + " floor curve=" + String(ch_setpoint) + " boiler setpoint=" + String(ch_setpoint));
+        }
     }
 }
