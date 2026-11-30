@@ -18,7 +18,7 @@ import plotly.graph_objects as go
 # --- Firmware constants ------------------------------------------------------------------
 # Radiators (first floor): setpoint + CURVE_SLOPE * (setpoint - outdoor) + CURVE_OFFSET
 CURVE_SLOPE = 1.3
-CURVE_OFFSET = 0.0
+CURVE_OFFSET = 3.0
 MIN_WATER = 25.0  # overall clamp of the water setpoint
 MAX_WATER = 55.0
 
@@ -41,7 +41,7 @@ def clamp(v: float, lo: float, hi: float) -> float:
 
 
 def radiator_curve(setpoint: float, outdoor: float) -> float:
-    """Curve part only; the firmware adds a PI trim (P = 5 * room error, I within +/-10 C)."""
+    """Curve part only; the firmware adds a P trim (P = 5 * room error; integral disabled)."""
     return clamp(
         setpoint + CURVE_SLOPE * (setpoint - outdoor) + CURVE_OFFSET,
         MIN_WATER,

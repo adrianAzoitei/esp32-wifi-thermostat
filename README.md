@@ -40,18 +40,19 @@ Two heat demands share one boiler:
 **Neither heats while the failsafe is active**, so if HA stops sending data, nothing heats, floor included.
 
 ```
-radiator curve = room setpoint + 1.3 × (room setpoint − outdoor)    (+ PI trim on the room error)
+radiator curve = room setpoint + 1.3 × (room setpoint − outdoor) + 3    (+ P trim on the room error)
 floor curve    = clamp(25 + 0.3 × (20 − outdoor), 25 °C, 35 °C)
 
-radiators only → water = radiator curve + PI
+radiators only → water = radiator curve + P
 floor only     → water = floor curve
-both           → water = max(radiator curve + PI, floor curve)
+both           → water = max(radiator curve + P, floor curve)
 water setpoint clamped to 25–55 °C
 ```
 
 - The floor unit's thermostatic mixing head (~40 °C) caps the floor side whenever the radiators need hotter water.
 - The outdoor temperature is pushed to `/outdoor_temperature` (HA sends the Met.no forecast temperature every 5 minutes). If none has arrived for 2 hours, 0 °C is assumed.
-- The PI trim (Kp 5, Ki 0.002, integral limited to ±10 °C) only runs for radiator demand, and keeps its learned value in between.
+- The P trim (Kp 5: 1 °C below setpoint → +5 °C water) only runs for radiator demand.
+- The integral is disabled (Ki 0). The radiator valves end every call while the leader room is still slightly below setpoint, so the integral never saw negative error and just wound up to its +10 °C limit and stayed there. The valves do the room control; the +3 °C curve offset replaces part of the warm-up boost it used to add. Raise `curveOffset` if rooms warm up slowly in all weather, or `curveSlope` if only in cold weather.
 - The 55 °C maximum keeps the return water cool enough for a condensing boiler to condense.
 - The water setpoint is sent to the boiler with fractional degrees (OpenTherm f8.8).
 - `tools/plot_curves.py` plots both curves (plotly). Its constants mirror the firmware.

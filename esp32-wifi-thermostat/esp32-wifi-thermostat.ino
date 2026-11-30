@@ -106,9 +106,9 @@ const float fallbackOutdoorTemp = 0.0;  // assumed outdoor temp when none is fre
 
 // Radiator heating curve (first floor, poorly insulated -> steeper):
 // base water temp = room setpoint + curveSlope * (room setpoint - outdoor) + curveOffset
-// e.g. setpoint 20, slope 1.3: outdoor 10 -> 33 C, outdoor 2 -> 43 C, outdoor -5 -> 52.5 C
+// e.g. setpoint 20, slope 1.3, offset 3: outdoor 10 -> 36 C, outdoor 2 -> 46.4 C, outdoor -5 -> 55 C (capped)
 const float curveSlope = 1.3;
-const float curveOffset = 0.0;
+const float curveOffset = 3.0;  // replaces the warm-up boost the (now disabled) integral used to add
 
 // Floor heating curve (ground floor, gentler): floorCurveBase + floorCurveSlope * (20 - outdoor),
 // clamped to floorMinWater..floorMaxWater. e.g. outdoor 10 -> 28 C, 2 -> 30.4 C, -5 -> 32.5 C.
@@ -222,7 +222,10 @@ bool floor_enabled = false;
 
 // PI trim on top of the heating curve (units: water C per room C, per room C*s)
 float Kp = 5.0;          // 1 C below setpoint -> +5 C water
-float Ki = 0.002;        // 1 C below setpoint for 1 h -> +7.2 C water
+// Integral disabled: the valves end every radiator call while the room is still slightly below
+// setpoint, so the PI never sees negative error and the integral could only wind up to +maxTrimI
+// and stay there. The valves do the room control; curve + P is enough for the water temperature.
+float Ki = 0.0;          // was 0.002 (1 C below setpoint for 1 h -> +7.2 C water)
 float Kd = 0.0;          // derivative unused: room temperature changes too slowly to help
 const float maxTrimI = 10.0;  // integral term limited to +/- this many C
 float P = 0.0;
