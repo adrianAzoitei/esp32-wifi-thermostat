@@ -106,9 +106,9 @@ const float fallbackOutdoorTemp = 0.0;  // assumed outdoor temp when none is fre
 
 // Radiator heating curve (first floor, poorly insulated -> steeper):
 // base water temp = room setpoint + curveSlope * (room setpoint - outdoor) + curveOffset
-// e.g. setpoint 20, slope 1.3, offset 3: outdoor 10 -> 36 C, outdoor 2 -> 46.4 C, outdoor -5 -> 55 C (capped)
+// e.g. setpoint 20, slope 1.3, offset 12: outdoor 10 -> 45 C, outdoor 2 -> 55.4 C, outdoor -5 -> 60 C (capped)
 const float curveSlope = 1.3;
-const float curveOffset = 3.0;  // replaces the warm-up boost the (now disabled) integral used to add
+const float curveOffset = 12.0;  // replaces the old integral's +10 C boost, plus a bit for slow-warming rooms
 
 // Floor heating curve (ground floor, gentler): floorCurveBase + floorCurveSlope * (20 - outdoor),
 // clamped to floorMinWater..floorMaxWater. e.g. outdoor 10 -> 28 C, 2 -> 30.4 C, -5 -> 32.5 C.
@@ -221,7 +221,7 @@ bool outdoor_temperature_received = false;
 bool floor_enabled = false;
 
 // PI trim on top of the heating curve (units: water C per room C, per room C*s)
-float Kp = 5.0;          // 1 C below setpoint -> +5 C water
+float Kp = 7.0;          // 1 C below setpoint -> +7 C water
 // Integral disabled: the valves end every radiator call while the room is still slightly below
 // setpoint, so the PI never sees negative error and the integral could only wind up to +maxTrimI
 // and stay there. The valves do the room control; curve + P is enough for the water temperature.
@@ -240,7 +240,7 @@ float prev_room_temperature = 0.0;
 bool pid_initialized = false;  // false -> next PID step skips the derivative (no previous sample)
 
 const float minWaterTemp = 25.0;  // lowest useful flow temp while heating (only sent while CH is active)
-const float maxWaterTemp = 55.0;  // keep return water low enough for the boiler to condense
+const float maxWaterTemp = 60.0;  // above ~55 C flow the boiler mostly stops condensing; allowed for faster warm-ups
 
 unsigned long ts = 0;      // last 1 s housekeeping tick
 unsigned long pid_ts = 0;  // last PID step
