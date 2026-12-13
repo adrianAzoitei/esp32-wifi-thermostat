@@ -61,6 +61,16 @@ water setpoint clamped to 25–60 °C
 
 The boiler's water pressure is read over OpenTherm (data ID 18) every ~10 request cycles and shown in the web UI and as `ch_pressure_bar` in `/metrics`. If the boiler repeatedly rejects the request, the thermostat stops asking and reports `ch_pressure_supported 0`.
 
+## WiFi reconnect
+
+The ESP32's built-in auto-reconnect can give up after some disconnects (for example when an access point reboots for a nightly firmware update), leaving the board running but offline until power-cycled. A watchdog in `loop()` handles this:
+
+- At boot it waits at most 20 s for WiFi, then starts anyway so the OpenTherm loop isn't held up; it keeps retrying in the background.
+- While offline it reconnects every 30 s, joining the **strongest** access point for the SSID (not the first one found).
+- If it's still offline after 10 minutes, it reboots. That doesn't change heating: HA can't reach the board while it's offline, so the failsafe turns heating off either way.
+- After reconnecting it logs how long it was down and the driver's disconnect reason code. `/metrics` exposes `wifi_reconnects_total` (recoveries since boot).
+- WiFi modem sleep is off (the board is mains powered).
+
 ## Logging (syslog)
 
 Everything printed to serial is also sent as RFC 5424 syslog over UDP to `syslog.home:514` (an OpenTelemetry collector that forwards to Loki). Override the destination in `secrets.h` with `#define SYSLOG_HOST "..."` / `#define SYSLOG_PORT ...`. Sending is fire-and-forget: if the collector or DNS is unavailable, lines are dropped and nothing blocks. Timestamps come from NTP (`pool.ntp.org`).

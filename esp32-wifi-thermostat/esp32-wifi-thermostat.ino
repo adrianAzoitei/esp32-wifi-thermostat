@@ -88,6 +88,71 @@ private:
 
 SyslogTee Log;
 
+// WiFi watchdog. The ESP32 core's own auto-reconnect can give up after some disconnects (e.g. the
+// access point rebooting for a firmware update), leaving the board running but offline until it's
+// power-cycled. checkWifi() (called every second from loop()) retries and, as a last resort, reboots.
+const unsigned long wifiBootWaitMs = 20UL * 1000UL;          // max wait for WiFi in setup()
+const unsigned long wifiRetryMs = 30UL * 1000UL;             // retry connecting this often while offline
+const unsigned long wifiRebootMs = 10UL * 60UL * 1000UL;     // still offline after this -> reboot
+
+volatile uint8_t wifi_disconnect_reason = 0;  // last reason code from the WiFi driver (set in its event task)
+bool wifi_lost = false;
+unsigned long wifi_lost_ms = 0;
+unsigned long wifi_retry_ms = 0;
+unsigned long wifi_reconnects = 0;
+bool mdns_started = false;
+
+void startMdns() {
+    if (!mdns_started && MDNS.begin("thermostat")) {
+        mdns_started = true;
+        Log.println("MDNS responder started");
+    }
+}
+
+void beginWifi() {
+    // Scan all channels and join the strongest access point for the SSID, instead of the first one
+    // found (which can be a distant AP with a weak signal).
+    WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
+    WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
+    WiFi.begin(ssid, password);
+}
+
+void checkWifi() {
+    unsigned long now = millis();
+    if (WiFi.status() == WL_CONNECTED) {
+        if (wifi_lost) {
+            wifi_lost = false;
+            wifi_reconnects++;
+            // Logged after reconnecting, so it reaches syslog (lines are dropped while offline)
+            Log.println("WiFi reconnected after " + String((now - wifi_lost_ms) / 1000) + " s (disconnect reason "
+                + String(wifi_disconnect_reason) + "), IP " + WiFi.localIP().toString() + ", RSSI "
+                + String(WiFi.RSSI()) + " dBm");
+        }
+        startMdns();
+        return;
+    }
+    if (!wifi_lost) {
+        wifi_lost = true;
+        wifi_lost_ms = now;
+        wifi_retry_ms = now;
+        Log.println("WiFi connection lost (reason " + String(wifi_disconnect_reason) + ")");
+        return;
+    }
+    if (now - wifi_lost_ms >= wifiRebootMs) {
+        // Heating is unaffected by the reboot itself: HA can't reach the board while it's offline, so
+        // the failsafe would turn heating off anyway; after the reboot it stays off until HA pushes again.
+        Log.println("WiFi still down after " + String(wifiRebootMs / 60000) + " min, rebooting");
+        delay(100);
+        ESP.restart();
+    }
+    if (now - wifi_retry_ms >= wifiRetryMs) {
+        wifi_retry_ms = now;
+        Log.println("WiFi still down, reconnecting");
+        WiFi.disconnect();
+        beginWifi();
+    }
+}
+
 //Master OpenTherm Shield pins configuration
 const int OT_IN_PIN = 21;  //4 for ESP8266 (D2), 21 for ESP32
 const int OT_OUT_PIN = 22; //5 for ESP8266 (D1), 22 for ESP32
@@ -555,6 +620,7 @@ void handleMetrics() {
     // uncalibrated (offset of several degrees between chips): use it for trends, not absolutes.
     response += "board_chip_temperature_celsius " + String(temperatureRead()) + "\n";
     response += "wifi_rssi_dbm " + String(WiFi.RSSI()) + "\n";
+    response += "wifi_reconnects_total " + String(wifi_reconnects) + "\n";  // WiFi recoveries since boot
     response += "uptime_seconds " + String(millis() / 1000) + "\n";
 
     server.send(200, "text/plain", response);
@@ -825,23 +891,33 @@ void setup(void) {
     digitalWrite(BUILTIN_LED, 0);
     Serial.begin(115200);
     WiFi.mode(WIFI_STA);
-    WiFi.begin(ssid, password);
+    WiFi.setSleep(false);  // mains powered: no modem sleep, for a more reliable connection
+    WiFi.onEvent([](WiFiEvent_t event, WiFiEventInfo_t info) {
+        wifi_disconnect_reason = info.wifi_sta_disconnected.reason;
+    }, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
+    beginWifi();
     Log.println("");
 
-    // Wait for connection
-    while (WiFi.status() != WL_CONNECTED) {
+    // Wait for the connection, but not forever: the OpenTherm loop must start (the boiler expects a
+    // message about every second). If WiFi isn't up yet, checkWifi() keeps retrying from loop().
+    unsigned long wifi_wait_start = millis();
+    while (WiFi.status() != WL_CONNECTED && millis() - wifi_wait_start < wifiBootWaitMs) {
         delay(500);
         Log.print(".");
     }
 
     Log.println("");
-    Log.print("Connected to ");
-    Log.println(ssid);
-    Log.print("IP address: ");
-    Log.println(WiFi.localIP());
-
-    if (MDNS.begin("thermostat")) {
-        Log.println("MDNS responder started");
+    if (WiFi.status() == WL_CONNECTED) {
+        Log.print("Connected to ");
+        Log.println(ssid);
+        Log.print("IP address: ");
+        Log.println(WiFi.localIP());
+        startMdns();
+    } else {
+        Log.println("WiFi not connected yet, continuing; will keep retrying");
+        wifi_lost = true;
+        wifi_lost_ms = millis();
+        wifi_retry_ms = wifi_lost_ms;
     }
 
     // UTC time for syslog timestamps (SNTP syncs in the background)
@@ -1035,6 +1111,7 @@ void loop(void) {
     if (now - ts >= 1000) {
         ts = now;
         updateFailsafe();
+        checkWifi();
     }
     bool rad = radiatorDemand();
     bool floorOn = floorDemand();
