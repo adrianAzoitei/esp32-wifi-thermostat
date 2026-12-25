@@ -41,7 +41,7 @@ Two heat demands share one boiler:
 
 ```
 radiator curve = room setpoint + 1.3 × (room setpoint − outdoor) + 12    (+ P trim on the room error)
-floor curve    = clamp(25 + 0.3 × (20 − outdoor), 25 °C, 35 °C)
+floor curve    = clamp(25 + 0.3 × (20 − outdoor) + floor offset, 25 °C, 40 °C)
 
 radiators only → water = radiator curve + P
 floor only     → water = floor curve
@@ -49,7 +49,8 @@ both           → water = max(radiator curve + P, floor curve)
 water setpoint clamped to 25–60 °C
 ```
 
-- The floor unit's thermostatic mixing head (~40 °C) caps the floor side whenever the radiators need hotter water.
+- The floor unit's thermostatic mixing head (~40 °C) caps the floor side whenever the radiators need hotter water. The floor curve's 40 °C maximum matches it.
+- The **floor offset** (−5 to +10 °C, default 0) is set from Home Assistant (`input_number.floor_curve_offset`, pushed to `/floor_offset`). It isn't stored on the board: HA re-sends it every 5 minutes, so after a reboot it's 0 until HA's next push. `/metrics` exposes it as `floor_curve_offset`.
 - The outdoor temperature is pushed to `/outdoor_temperature` (HA sends the Met.no forecast temperature every 5 minutes). If none has arrived for 2 hours, 0 °C is assumed.
 - The P trim (Kp 7: 1 °C below setpoint → +7 °C water) only runs for radiator demand.
 - The integral is disabled (Ki 0). The radiator valves end every call while the leader room is still slightly below setpoint, so the integral never saw negative error and just wound up to its +10 °C limit and stayed there. The valves do the room control; the +12 °C curve offset replaces the +10 °C boost it used to add, plus a little extra because one room warmed up too slowly even with it. Raise `curveOffset` if rooms warm up slowly in all weather, or `curveSlope` if only in cold weather.
@@ -85,6 +86,7 @@ Everything printed to serial is also sent as RFC 5424 syslog over UDP to `syslog
 | `/room_setpoint` | Set target room temperature (`value=<°C>`, clamped to 0–30) |
 | `/outdoor_temperature` | Set outdoor temperature for the heating curve (`value=<°C>`, -40 to 50) |
 | `/floor` | Enable/disable the floor heating base load (`value=0\|1`) |
+| `/floor_offset` | Set the floor curve offset (`value=<°C>`, -5 to 10) |
 | `/radiators` | Radiator demand from HA (`value=0\|1`: any valve calling for heat) |
 | `/status` | Set mode bitmask (`value=<0-255>`; bit 2 = cooling; bit 0 is ignored, radiator demand comes from `/radiators`) |
 | `/reset` | Reset PID state |

@@ -175,13 +175,20 @@ const float fallbackOutdoorTemp = 0.0;  // assumed outdoor temp when none is fre
 const float curveSlope = 1.3;
 const float curveOffset = 12.0;  // replaces the old integral's +10 C boost, plus a bit for slow-warming rooms
 
-// Floor heating curve (ground floor, gentler): floorCurveBase + floorCurveSlope * (20 - outdoor),
-// clamped to floorMinWater..floorMaxWater. e.g. outdoor 10 -> 28 C, 2 -> 30.4 C, -5 -> 32.5 C.
-// The floor unit's thermostatic mixing head (~40 C) caps the floor side when radiators need more.
+// Floor heating curve (ground floor, gentler):
+// floorCurveBase + floorCurveSlope * (20 - outdoor) + floor_curve_offset, clamped to floorMinWater..floorMaxWater.
+// e.g. offset 0: outdoor 10 -> 28 C, 2 -> 30.4 C, -5 -> 32.5 C; offset +5: 33 / 35.4 / 37.5 C.
+// The floor unit's thermostatic mixing head (~40 C) caps the floor side when radiators need more,
+// so floorMaxWater matches it: higher would only heat the boiler loop, not the floor.
 const float floorCurveBase = 25.0;
 const float floorCurveSlope = 0.3;
 const float floorMinWater = 25.0;
-const float floorMaxWater = 35.0;
+const float floorMaxWater = 40.0;
+// Floor curve offset, set from Home Assistant (POST /floor_offset). Not stored on the board: HA
+// sends it with its regular 5-minute push, so after a reboot it's 0 until HA's next push.
+const float floorOffsetMin = -5.0;
+const float floorOffsetMax = 10.0;
+float floor_curve_offset = 0.0;
 const float floorOutdoorCutoff = 16.0;  // no floor demand at or above this outdoor temperature
 
 // Controller runs every 30 s: curve + PI trim on the room temperature error
@@ -372,7 +379,7 @@ float heatingCurve(float setpoint) {
 }
 
 float floorCurve() {
-    float t = floorCurveBase + floorCurveSlope * (20.0f - effectiveOutdoorTemperature());
+    float t = floorCurveBase + floorCurveSlope * (20.0f - effectiveOutdoorTemperature()) + floor_curve_offset;
     return constrain(t, floorMinWater, floorMaxWater);
 }
 
@@ -611,6 +618,7 @@ void handleMetrics() {
     response += "floor_enabled " + String(floor_enabled ? 1 : 0) + "\n";
     response += "floor_demand " + String(floorDemand() ? 1 : 0) + "\n";
     response += "floor_curve_setpoint " + String(floorCurve()) + "\n";
+    response += "floor_curve_offset " + String(floor_curve_offset) + "\n";
     response += "failsafe " + String(failsafe ? 1 : 0) + "\n";
     response += "pid_p " + String(P) + "\n";
     response += "pid_i " + String(I) + "\n";
@@ -743,6 +751,24 @@ void handleFloor() {
         Log.println(String(">>> Floor heating ") + (value == 1 ? "enabled" : "disabled"));
     }
     floor_enabled = value == 1;
+    markHaContact();
+    server.send(200, "text/html", String("ok"));
+}
+
+void handleFloorOffset() {
+    float t;
+    if (!parseFloatArg("value", t)) {
+        sendBadRequest("value must be a number");
+        return;
+    }
+    if (t < floorOffsetMin || t > floorOffsetMax) {
+        sendBadRequest("value out of range (" + String(floorOffsetMin) + " to " + String(floorOffsetMax) + ")");
+        return;
+    }
+    if (t != floor_curve_offset) {
+        Log.println(">>> Floor curve offset: " + String(floor_curve_offset) + " -> " + String(t));
+    }
+    floor_curve_offset = t;
     markHaContact();
     server.send(200, "text/html", String("ok"));
 }
@@ -938,6 +964,7 @@ void setup(void) {
     server.on("/outdoor_temperature", handleOutdoorTemperature);
     server.on("/floor", handleFloor);
     server.on("/radiators", handleRadiators);
+    server.on("/floor_offset", handleFloorOffset);
     server.on("/test", []() {
         server.send(200, "text/plain", "this works as well");
         });

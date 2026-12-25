@@ -22,11 +22,13 @@ CURVE_OFFSET = 12.0
 MIN_WATER = 25.0  # overall clamp of the water setpoint
 MAX_WATER = 60.0
 
-# Floor (ground floor): FLOOR_BASE + FLOOR_SLOPE * (20 - outdoor), clamped
+# Floor (ground floor): FLOOR_BASE + FLOOR_SLOPE * (20 - outdoor) + FLOOR_OFFSET, clamped.
+# FLOOR_OFFSET is set from Home Assistant at runtime; plotted at its default.
 FLOOR_BASE = 25.0
 FLOOR_SLOPE = 0.3
+FLOOR_OFFSET = 0.0
 FLOOR_MIN = 25.0
-FLOOR_MAX = 35.0
+FLOOR_MAX = 40.0
 FLOOR_OUTDOOR_CUTOFF = 16.0  # no floor demand at or above this outdoor temperature
 
 MIXING_HEAD_CAP = 40.0  # thermostatic mixing head on the floor unit (manual setting)
@@ -52,7 +54,7 @@ def radiator_curve(setpoint: float, outdoor: float) -> float:
 def floor_curve(outdoor: float) -> float | None:
     if outdoor >= FLOOR_OUTDOOR_CUTOFF:
         return None  # no floor demand
-    return clamp(FLOOR_BASE + FLOOR_SLOPE * (20.0 - outdoor), FLOOR_MIN, FLOOR_MAX)
+    return clamp(FLOOR_BASE + FLOOR_SLOPE * (20.0 - outdoor) + FLOOR_OFFSET, FLOOR_MIN, FLOOR_MAX)
 
 
 def build_figure() -> go.Figure:
@@ -74,7 +76,7 @@ def build_figure() -> go.Figure:
         fillcolor="#4c78a8",
         opacity=0.10,
         line_width=0,
-        annotation_text="floor range 25–35 °C",
+        annotation_text="floor range 25–40 °C",
         annotation_position="bottom left",
     )
 
